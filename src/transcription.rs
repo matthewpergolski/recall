@@ -15,10 +15,11 @@ use crate::audio::{
     generation_is_current, lock_session_publish, maybe_discard_session_audio, refresh_track_alias,
     segment_take_index, usable_audio_segments, AudioRetention, AudioTrack,
 };
+use crate::capture_sources::helper_binary;
 use crate::loudness::{follow, left_over_share, Loudness, Rise, NEAR_LAG_MS, WIDE_LAG_MS};
 use crate::session::{
-    default_storage_dir, list_sessions, mark_transcript_ready, read_session_title,
-    session_from_arg, transcription_dir, transcription_work_dir,
+    mark_transcript_ready, read_session_title, resolve_named_or_latest, transcription_dir,
+    transcription_work_dir,
 };
 use crate::timeline::{part_start_ns, place, Part, TrackPlacement};
 
@@ -417,11 +418,6 @@ impl AsrEngine {
             )?)),
         }
     }
-}
-
-#[allow(dead_code)]
-pub fn transcribe(options: &TranscribeOptions) -> io::Result<TranscribeResult> {
-    transcribe_with_progress(options, |_| {})
 }
 
 pub fn transcribe_with_progress<F>(
@@ -1000,22 +996,11 @@ fn refresh_published_aliases(session_path: &Path, tracks: &[TrackResult]) -> io:
 }
 
 fn resolve_session_path(options: &TranscribeOptions) -> io::Result<PathBuf> {
-    match &options.target {
-        TranscribeTarget::Session(path) => session_from_arg(options.storage_dir.as_deref(), path),
-        TranscribeTarget::Latest => {
-            let storage_dir = match &options.storage_dir {
-                Some(path) => path.clone(),
-                None => default_storage_dir()?,
-            };
-            let sessions = list_sessions(&storage_dir)?;
-            sessions.into_iter().next().ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!("No Recall sessions found in {}", storage_dir.display()),
-                )
-            })
-        }
-    }
+    let session = match &options.target {
+        TranscribeTarget::Session(path) => Some(path.as_path()),
+        TranscribeTarget::Latest => None,
+    };
+    resolve_named_or_latest(options.storage_dir.as_deref(), session)
 }
 
 fn resolve_ffmpeg_binary(options: &TranscribeOptions) -> io::Result<PathBuf> {
@@ -1252,20 +1237,10 @@ pub fn probe_apple_speech_status() -> AppleSpeechDoctorStatus {
 
 fn resolve_capture_helper() -> Option<PathBuf> {
     let helper_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("capture-helper");
-    capture_helper_binary(&helper_dir).or_else(|| {
+    helper_binary(&helper_dir).or_else(|| {
         find_binary("swift")?;
         Some(helper_dir)
     })
-}
-
-fn capture_helper_binary(helper_dir: &Path) -> Option<PathBuf> {
-    [
-        helper_dir.join(".build/debug/recall-capture"),
-        helper_dir.join(".build/arm64-apple-macosx/debug/recall-capture"),
-        helper_dir.join(".build/x86_64-apple-macosx/debug/recall-capture"),
-    ]
-    .into_iter()
-    .find(|path| path.exists())
 }
 
 fn capture_helper_command(helper: &Path) -> Command {

@@ -115,13 +115,16 @@ pub(crate) fn unique_local_subjects(checkout: &Path) -> io::Result<Vec<String>> 
     Ok(subjects_from_log(&String::from_utf8_lossy(&output.stdout)))
 }
 
-pub(crate) fn choose_aside_path(checkout: &Path, date: &str) -> io::Result<PathBuf> {
-    let parent = checkout.parent().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("Checkout {} has no parent directory", checkout.display()),
-        )
-    })?;
+fn checkout_parent_and_name(checkout: &Path) -> io::Result<(PathBuf, String)> {
+    let parent = checkout
+        .parent()
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("Checkout {} has no parent directory", checkout.display()),
+            )
+        })?
+        .to_path_buf();
     let name = checkout
         .file_name()
         .ok_or_else(|| {
@@ -130,7 +133,13 @@ pub(crate) fn choose_aside_path(checkout: &Path, date: &str) -> io::Result<PathB
                 format!("Checkout {} has no directory name", checkout.display()),
             )
         })?
-        .to_string_lossy();
+        .to_string_lossy()
+        .into_owned();
+    Ok((parent, name))
+}
+
+pub(crate) fn choose_aside_path(checkout: &Path, date: &str) -> io::Result<PathBuf> {
+    let (parent, name) = checkout_parent_and_name(checkout)?;
     let base = parent.join(format!("{name}-old-{date}"));
     if !base.exists() {
         return Ok(base);
@@ -307,21 +316,7 @@ Local files are in {aside}. Clone is in {temp}.",
 }
 
 fn choose_clone_temp(checkout: &Path) -> io::Result<PathBuf> {
-    let parent = checkout.parent().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("Checkout {} has no parent directory", checkout.display()),
-        )
-    })?;
-    let name = checkout
-        .file_name()
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("Checkout {} has no directory name", checkout.display()),
-            )
-        })?
-        .to_string_lossy();
+    let (parent, name) = checkout_parent_and_name(checkout)?;
     let pid = std::process::id();
     for n in 0..10_000 {
         let candidate = parent.join(format!(".{name}.recall-clone-{pid}-{n}"));
