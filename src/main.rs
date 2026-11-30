@@ -17,6 +17,9 @@ mod update;
 mod update_progress;
 mod update_repair;
 
+#[cfg(test)]
+mod prop_batch_extra;
+
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
