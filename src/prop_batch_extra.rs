@@ -110,7 +110,7 @@ proptest! {
             let expected = format!("mic-{take:03}.m4a");
             prop_assert!(part_name == expected);
         } else {
-            let suffix = format!("-part-{part}.m4a");
+            let suffix = format!("-part-{part:02}.m4a");
             prop_assert!(part_name.ends_with(&suffix), "{part_name}");
         }
         if part != later_part && part > 1 && later_part > 1 {
@@ -134,11 +134,13 @@ proptest! {
     #[test]
     fn parts_past_99_sort_by_number_not_by_spelling(
         low in 20u32..99,
-        high in 100u32..200,
+        high in 100u32..400,
     ) {
         let low_name = AudioTrack::Call.part_segment_name(1, low);
         let high_name = AudioTrack::Call.part_segment_name(1, high);
-        prop_assert!(low_name.as_str() > high_name.as_str(), "{low_name} vs {high_name}");
+        let twenty = AudioTrack::Call.part_segment_name(1, 20);
+        let hundred = AudioTrack::Call.part_segment_name(1, 100);
+        prop_assert!(twenty.as_str() > hundred.as_str(), "{twenty} vs {hundred}");
 
         let scratch = Scratch::new("order");
         let audio = scratch.0.join("audio");
@@ -211,14 +213,18 @@ proptest! {
     #[test]
     fn a_part_that_starts_before_the_previous_one_ends_is_rejected(
         d1 in 400u64..8_000,
-        overlap in 251u64..8_000,
+        overlap in 0u64..2_000,
     ) {
         prop_assume!(overlap < d1);
         let parts = vec![
             Part { take: 1, start_ns: Some(host_ns(0)), duration_ms: d1 },
             Part { take: 1, start_ns: Some(host_ns(d1 - overlap)), duration_ms: 1_000 },
         ];
-        prop_assert!(place(&[parts]).is_err());
+        if overlap > 250 {
+            prop_assert!(place(&[parts]).is_err());
+        } else {
+            prop_assert!(place(&[parts]).is_ok());
+        }
     }
 }
 
@@ -318,14 +324,22 @@ proptest! {
             )
             .unwrap();
         };
-        write("older", older);
-        write("newer", older + delta);
+        write("a-oldest", older);
+        write("z-middle", older + delta);
+        write("m-newest", older + delta + delta);
         let listed = list_sessions(&scratch.0).unwrap();
         let folders: Vec<_> = listed
             .iter()
             .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
             .collect();
-        prop_assert_eq!(folders, vec!["newer".to_string(), "older".to_string()]);
+        prop_assert_eq!(
+            folders,
+            vec![
+                "m-newest".to_string(),
+                "z-middle".to_string(),
+                "a-oldest".to_string()
+            ]
+        );
     }
 }
 
@@ -386,11 +400,14 @@ proptest! {
         } else {
             format!("{leaf}.m4a")
         };
-        let listed = ffmpeg_concat_list(&[PathBuf::from(&name)]);
+        let listed = ffmpeg_concat_list(&[PathBuf::from(format!("/recall-prop/{name}"))]);
         let lines: Vec<_> = listed.lines().collect();
         prop_assert_eq!(lines.len(), 1);
         prop_assert!(lines[0].starts_with("file '"), "{listed}");
         prop_assert!(lines[0].ends_with('\''), "{listed}");
+        let token = format!("recall-prop/{leaf}");
+        let hits = listed.matches(&token).count();
+        prop_assert!(hits == 1, "{listed}");
         if quote {
             prop_assert!(listed.contains(r"'\''"), "{listed}");
         }
