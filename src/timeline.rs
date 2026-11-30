@@ -303,6 +303,62 @@ mod tests {
     }
 
     #[test]
+    fn one_track_placement_stays_monotonic() {
+        for duration in [0u64, 1, 250, 1_000, 7_500] {
+            for gap in [0u64, 1, 249, 250, 1_000] {
+                let parts = vec![part(1, 0, duration), part(1, duration + gap, 500)];
+                let placements = place(&[parts]).unwrap_or_else(|error| {
+                    panic!("duration {duration} gap {gap} refused: {error}")
+                });
+                assert_track_monotonic(&placements[0], duration + gap + 500);
+            }
+        }
+
+        // Take 2 uses a smaller host clock. Its parts still sit after take 1.
+        let placements = place(&[
+            vec![
+                part(1, 300, 10_000),
+                Part {
+                    take: 2,
+                    start_ns: Some(5 * SECOND_NS),
+                    duration_ms: 5_000,
+                },
+            ],
+            vec![
+                part(1, 0, 10_500),
+                Part {
+                    take: 2,
+                    start_ns: Some(5 * SECOND_NS + 200 * 1_000_000),
+                    duration_ms: 4_000,
+                },
+            ],
+        ])
+        .unwrap();
+        for placement in &placements {
+            assert_track_monotonic(placement, 20_000);
+        }
+    }
+
+    fn assert_track_monotonic(placement: &TrackPlacement, horizon_ms: u64) {
+        let mut last_at = 0u64;
+        for gap in &placement.gaps {
+            assert!(gap.at_ms >= last_at, "{placement:?}");
+            last_at = gap.at_ms;
+        }
+        let mut previous = 0u64;
+        let mut cursor = 0u64;
+        while cursor <= horizon_ms {
+            let unaligned = placement.unaligned_ms(cursor);
+            assert!(
+                unaligned >= previous,
+                "unaligned went from {previous} to {unaligned} at {cursor} ms in {placement:?}"
+            );
+            previous = unaligned;
+            cursor += 50;
+        }
+    }
+
+    #[test]
     fn reads_the_start_time_the_helper_wrote_beside_the_session() {
         let session = std::env::temp_dir().join(format!("recall-timeline-{}", std::process::id()));
         let audio = session.join("audio/mic-002-part-02.m4a");

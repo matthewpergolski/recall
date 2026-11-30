@@ -292,6 +292,18 @@ fn write_capture_progress_unlocked(
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
+    debug_assert!(
+        progress.completed_take <= progress.take_count,
+        "completed take {} is ahead of take count {}",
+        progress.completed_take,
+        progress.take_count
+    );
+    debug_assert!(
+        progress.transcribed_take <= progress.completed_take,
+        "transcribed take {} is ahead of completed take {}",
+        progress.transcribed_take,
+        progress.completed_take
+    );
     fs::write(&path, serde_json::to_string_pretty(&progress)?)?;
     Ok(progress)
 }
@@ -445,7 +457,9 @@ pub fn session_has_successful_transcript(session_path: &Path) -> bool {
 
 pub fn mark_audio_transcribed(session_path: &Path) -> io::Result<CaptureProgress> {
     let mut progress = read_capture_progress(session_path);
-    progress.transcribed_take = progress.completed_take.max(progress.take_count);
+    // take_count moves as soon as the next take starts. That take has no
+    // transcript yet, so only a finished take counts as transcribed.
+    progress.transcribed_take = progress.transcribed_take.max(progress.completed_take);
     // Caller (transcribe) already holds SessionPublishLock; do not reacquire.
     write_capture_progress_unlocked(session_path, progress)
 }
@@ -728,6 +742,12 @@ pub fn refresh_track_alias(
     source: &Path,
 ) -> io::Result<PathBuf> {
     let alias = audio_dir(session_path).join(track.alias_name());
+    if !source.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("audio source {} is not a file yet", source.display()),
+        ));
+    }
     if source == alias {
         return Ok(alias);
     }
@@ -867,13 +887,13 @@ fn parse_fixed_digits(value: &str, width: usize) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::{
-        acquire_capture_lock, capture_lock_path, discover_track_segments, ffmpeg_concat_list,
-        helper_restart_allowed, lock_session_publish, mark_audio_transcribed,
-        maybe_discard_session_audio, next_helper_part_name, next_take_index,
+        acquire_capture_lock, capture_lock_path, copy_take1_aliases, discover_track_segments,
+        ffmpeg_concat_list, helper_restart_allowed, lock_session_publish, mark_audio_transcribed,
+        maybe_discard_session_audio, next_helper_part_name, next_take_index, parse_segment_name,
         prepare_continued_take, promote_legacy_aliases_to_take1, read_capture_progress,
-        remove_lock_if_identity_matches, resume_block_reason, session_folder_is_sticky,
-        usable_audio_segments, write_capture_progress, AudioRetention, AudioTrack, CaptureProgress,
-        MAX_HELPER_RESTARTS,
+        refresh_track_alias, remove_lock_if_identity_matches, resume_block_reason,
+        session_folder_is_sticky, usable_audio_segments, write_capture_progress, AudioRetention,
+        AudioTrack, CaptureProgress, MAX_HELPER_RESTARTS,
     };
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -1032,6 +1052,136 @@ mod tests {
         fs::write(&part, vec![0u8; 128]).unwrap();
         let usable = usable_audio_segments(Path::new("/usr/bin/false"), &[truncated, part.clone()]);
         assert!(usable.is_empty() || usable == vec![part]);
+        let _ = fs::remove_dir_all(session);
+    }
+
+    #[test]
+    fn helper_part_numbers_strictly_increase_and_parse_back() {
+        let mut previous_part = 1u32;
+        for restarts in 0..MAX_HELPER_RESTARTS {
+            let name = next_helper_part_name(AudioTrack::Mic, 7, restarts).unwrap();
+            let parsed = parse_segment_name(Path::new(&name), AudioTrack::Mic).unwrap();
+            assert_eq!(parsed.take, 7);
+            assert_eq!(parsed.part, restarts + 2);
+            assert!(parsed.part > previous_part, "{name}");
+            previous_part = parsed.part;
+        }
+        assert_eq!(
+            next_helper_part_name(AudioTrack::Call, 7, MAX_HELPER_RESTARTS),
+            None
+        );
+    }
+
+    #[test]
+    fn discovered_parts_of_one_track_increase_by_take_then_part() {
+        let session = unique_session_dir("part-order");
+        let audio = session.join("audio");
+        fs::create_dir_all(&audio).unwrap();
+        let mut names = Vec::new();
+        for take in 1..=4u32 {
+            for part in 1..=5u32 {
+                names.push(AudioTrack::Mic.part_segment_name(take, part));
+            }
+        }
+        for name in names.iter().rev() {
+            fs::write(audio.join(name), b"x").unwrap();
+        }
+        let found = discover_track_segments(&session, AudioTrack::Mic, None);
+        let parsed: Vec<_> = found
+            .iter()
+            .map(|path| parse_segment_name(path, AudioTrack::Mic).unwrap())
+            .collect();
+        assert_eq!(parsed.len(), 20);
+        for window in parsed.windows(2) {
+            assert!(window[0] < window[1], "{window:?}");
+        }
+        let _ = fs::remove_dir_all(session);
+    }
+
+    #[test]
+    fn a_finished_take_does_not_mark_the_open_take_transcribed() {
+        let session = unique_session_dir("open-take");
+        let audio = session.join("audio");
+        fs::create_dir_all(&audio).unwrap();
+        fs::write(audio.join("mic-001.m4a"), b"one").unwrap();
+        fs::write(audio.join("mic-002.m4a"), b"two").unwrap();
+        fs::write(session.join("transcript.md"), "# Transcript\n\nTake one.\n").unwrap();
+        write_capture_progress(
+            &session,
+            CaptureProgress {
+                take_count: 2,
+                completed_take: 1,
+                elapsed_ms: 0,
+                transcribed_take: 0,
+            },
+        )
+        .unwrap();
+
+        let progress = mark_audio_transcribed(&session).unwrap();
+        assert_eq!(progress.transcribed_take, 1);
+
+        write_capture_progress(
+            &session,
+            CaptureProgress {
+                take_count: 2,
+                completed_take: 2,
+                elapsed_ms: 0,
+                transcribed_take: progress.transcribed_take,
+            },
+        )
+        .unwrap();
+        let discarded = maybe_discard_session_audio(
+            &session,
+            AudioRetention {
+                keep_audio: false,
+                is_recording: false,
+                is_open_session: false,
+            },
+        )
+        .unwrap();
+        assert!(!discarded);
+        assert!(audio.join("mic-002.m4a").exists());
+        let _ = fs::remove_dir_all(session);
+    }
+
+    #[test]
+    fn alias_publish_fails_when_the_source_file_is_absent() {
+        let session = unique_session_dir("alias-missing");
+        let missing = session.join("audio/mic-001.m4a");
+        let alias = session.join("audio/mic.m4a");
+        assert!(refresh_track_alias(&session, AudioTrack::Mic, &missing).is_err());
+        assert!(!alias.exists());
+        assert!(refresh_track_alias(&session, AudioTrack::Mic, &alias).is_err());
+        assert!(!alias.exists());
+        fs::create_dir_all(alias.parent().unwrap()).unwrap();
+        fs::write(&alias, b"mic").unwrap();
+        assert!(refresh_track_alias(&session, AudioTrack::Mic, &alias).is_ok());
+        assert_eq!(fs::read(&alias).unwrap(), b"mic");
+        let _ = fs::remove_dir_all(session);
+    }
+
+    #[test]
+    fn take_names_through_999_round_trip() {
+        for take in [1u32, 2, 10, 99, 999] {
+            let name = AudioTrack::Mic.segment_name(take);
+            let parsed = parse_segment_name(Path::new(&name), AudioTrack::Mic).unwrap();
+            assert_eq!(parsed.take, take, "{name}");
+            assert_eq!(parsed.part, 1, "{name}");
+        }
+    }
+
+    #[test]
+    fn take_one_alias_is_published_only_after_the_part_exists() {
+        let session = unique_session_dir("alias-after");
+        let audio = session.join("audio");
+        fs::create_dir_all(&audio).unwrap();
+        copy_take1_aliases(&session).unwrap();
+        assert!(!audio.join("mic.m4a").exists());
+        assert!(!audio.join("call.m4a").exists());
+        fs::write(audio.join("mic-001.m4a"), b"mic").unwrap();
+        copy_take1_aliases(&session).unwrap();
+        assert_eq!(fs::read(audio.join("mic.m4a")).unwrap(), b"mic");
+        assert!(!audio.join("call.m4a").exists());
         let _ = fs::remove_dir_all(session);
     }
 
