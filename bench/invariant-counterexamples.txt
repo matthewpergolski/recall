@@ -1,0 +1,70 @@
+Failing checks before the fixes. Command:
+
+  flock /tmp/recall-cargo.build cargo test -- --test-threads=8 one_source_cue_times_stay_ordered a_cue_that_ends_before a_vtt_hour_that_does_not an_inverted_mic_line a_finished_take_does_not alias_publish_fails a_blocked_start_stops one_track_placement_stays helper_part_numbers_strictly discovered_parts_of_one take_one_alias_is_published new_sessions_keep_only
+
+5 passed, 7 failed. The passes were the invariants that already held. The failures:
+
+---- audio::tests::a_finished_take_does_not_mark_the_open_take_transcribed stdout ----
+
+thread 'audio::tests::a_finished_take_does_not_mark_the_open_take_transcribed' panicked at src/audio.rs:1098:9:
+assertion `left == right` failed
+  left: 2
+ right: 1
+
+Input: capture progress take_count 2, completed_take 1, transcribed_take 0.
+mark_audio_transcribed set transcribed_take to 2, the open take.
+
+---- audio::tests::alias_publish_fails_when_the_source_file_is_absent stdout ----
+
+thread 'audio::tests::alias_publish_fails_when_the_source_file_is_absent' panicked at src/audio.rs:1131:9:
+assertion failed: refresh_track_alias(&session, AudioTrack::Mic, &alias).is_err()
+
+Input: audio/mic.m4a does not exist, and the source path is that same path.
+refresh_track_alias returned Ok.
+
+---- transcription::tests::a_cue_that_ends_before_it_starts_is_left_out stdout ----
+
+thread 'transcription::tests::a_cue_that_ends_before_it_starts_is_left_out' panicked at src/transcription.rs:3779:9:
+assertion `left == right` failed
+  left: 2
+ right: 1
+
+Input: a cue "00:00:05.000 --> 00:00:01.000" followed by a normal cue.
+The backwards cue was kept.
+
+---- transcription::tests::a_vtt_hour_that_does_not_fit_is_skipped stdout ----
+
+thread 'transcription::tests::a_vtt_hour_that_does_not_fit_is_skipped' panicked at src/transcription.rs:2283:13:
+attempt to multiply with overflow
+
+Input: cue hour 18446744073709551615.
+parse_vtt_time multiplied hours by 60 and overflowed.
+
+---- transcription::tests::one_source_cue_times_stay_ordered_across_fraction_widths stdout ----
+
+thread 'transcription::tests::one_source_cue_times_stay_ordered_across_fraction_widths' panicked at src/transcription.rs:3760:9:
+assertion `left == right` failed
+  left: [(6000, 1600), (1900, 1950), (1095, 2001)]
+ right: [(1500, 1600), (1900, 1950), (1950, 2100)]
+
+Input, one mic source, in file order:
+  00:00:01.5000 --> 00:00:01.600
+  00:00:01.900 --> 00:00:01.950
+  00:00:01.95 --> 00:00:02.1
+The fraction was read as a millisecond count. 1.5000 became 6000 ms, and 1.95 became 1095 ms, so the later cue starts before the earlier one. 1.5000 also ends before it starts.
+
+---- transcription::tests::an_inverted_mic_line_does_not_rewind_the_measure stdout ----
+
+thread 'transcription::tests::an_inverted_mic_line_does_not_rewind_the_measure' panicked at src/transcription.rs:2649:34:
+attempt to subtract with overflow
+
+Input: a mic line with start_ms 5000 and end_ms 1000.
+MicAudio::measure computed (end - start) and overflowed.
+
+---- tui::tests::a_blocked_start_stops_the_recording_clock stdout ----
+
+thread 'tui::tests::a_blocked_start_stops_the_recording_clock' panicked at src/tui.rs:2443:9:
+the recording clock runs only while a take is recording
+
+Input: state Ready, started_at set, then the lock-failure transition (leave_recording_clock).
+State became Ended and started_at stayed set.

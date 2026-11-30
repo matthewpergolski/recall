@@ -2216,14 +2216,20 @@ fn parse_vtt_segments_with_offset(
         }
 
         let text = clean_transcript_text(&strip_vtt_markup(&text_lines.join(" ")));
-        if !text.is_empty() {
-            segments.push(TranscriptSegment {
-                start_ms: start + offset_ms,
-                end_ms: end + offset_ms,
-                track,
-                text,
-            });
+        if text.is_empty() || end < start {
+            continue;
         }
+        let (Some(start_ms), Some(end_ms)) =
+            (start.checked_add(offset_ms), end.checked_add(offset_ms))
+        else {
+            continue;
+        };
+        segments.push(TranscriptSegment {
+            start_ms,
+            end_ms,
+            track,
+            text,
+        });
     }
 
     Ok(segments)
@@ -2266,7 +2272,7 @@ fn parse_vtt_timing(line: &str) -> Option<(u64, u64)> {
 }
 
 fn parse_vtt_time(value: &str) -> Option<u64> {
-    let mut parts = value.split(':').collect::<Vec<_>>();
+    let mut parts = value.trim().split(':').collect::<Vec<_>>();
     if parts.len() == 2 {
         parts.insert(0, "0");
     }
@@ -2274,13 +2280,32 @@ fn parse_vtt_time(value: &str) -> Option<u64> {
         return None;
     }
 
-    let hours = parts[0].parse::<u64>().ok()?;
-    let minutes = parts[1].parse::<u64>().ok()?;
-    let (seconds, millis) = parts[2].split_once('.')?;
-    let seconds = seconds.parse::<u64>().ok()?;
-    let millis = millis.parse::<u64>().ok()?;
+    let hours: u64 = parts[0].parse().ok()?;
+    let minutes: u64 = parts[1].parse().ok()?;
+    let (seconds, fraction) = parts[2].split_once('.')?;
+    let seconds: u64 = seconds.parse().ok()?;
+    let millis = fractional_seconds_to_millis(fraction)?;
 
-    Some((((hours * 60 + minutes) * 60 + seconds) * 1000) + millis)
+    hours
+        .checked_mul(3_600_000)?
+        .checked_add(minutes.checked_mul(60_000)?)?
+        .checked_add(seconds.checked_mul(1_000)?)?
+        .checked_add(millis)
+}
+
+/// A WebVTT fraction is a fraction of a second. `5` is 500 ms, `50` is 500 ms,
+/// and `500` is 500 ms. Extra digits round to the nearest millisecond.
+fn fractional_seconds_to_millis(fraction: &str) -> Option<u64> {
+    if fraction.is_empty() || !fraction.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    if fraction.len() <= 3 {
+        let value: u64 = fraction.parse().ok()?;
+        return Some(value * 10u64.pow((3 - fraction.len()) as u32));
+    }
+    let millis: u64 = fraction.get(..3)?.parse().ok()?;
+    let round_up = fraction.as_bytes().get(3).is_some_and(|byte| *byte >= b'5');
+    Some(millis + u64::from(round_up))
 }
 
 fn read_whisper_output(output_base: &Path, wav: &Path) -> io::Result<String> {
@@ -2643,6 +2668,9 @@ impl MicAudio {
 
         let mut lines = std::collections::HashMap::new();
         for segment in segments.iter().filter(|segment| segment.track == "mic") {
+            if segment.end_ms < segment.start_ms {
+                continue;
+            }
             // The line's times on the mic track's own audio.
             let start = segment.start_ms.saturating_sub(timeline.mic.offset_ms);
             let end = segment.end_ms.saturating_sub(timeline.mic.offset_ms);
@@ -3737,6 +3765,79 @@ mod tests {
             path_with_added_extension(Path::new("work/call.wav"), "txt"),
             Path::new("work/call.wav.txt")
         );
+    }
+
+    #[test]
+    fn one_source_cue_times_stay_ordered_across_fraction_widths() {
+        let segments = parse_vtt_segments_with_offset(
+            "mic",
+            "WEBVTT\n\n\
+00:00:01.5000 --> 00:00:01.600\n\
+scaled\n\n\
+00:00:01.900 --> 00:00:01.950\n\
+earlier\n\n\
+00:00:01.95 --> 00:00:02.1\n\
+later\n",
+            0,
+        )
+        .unwrap();
+        let times: Vec<(u64, u64)> = segments
+            .iter()
+            .map(|segment| (segment.start_ms, segment.end_ms))
+            .collect();
+        assert_eq!(times, vec![(1_500, 1_600), (1_900, 1_950), (1_950, 2_100)]);
+        assert!(
+            times.windows(2).all(|pair| pair[0].0 <= pair[1].0),
+            "{times:?}"
+        );
+        assert!(times.iter().all(|(start, end)| end >= start), "{times:?}");
+    }
+
+    #[test]
+    fn a_cue_that_ends_before_it_starts_is_left_out() {
+        let segments = parse_vtt_segments_with_offset(
+            "mic",
+            "WEBVTT\n\n00:00:05.000 --> 00:00:01.000\nnope\n\n00:00:06.000 --> 00:00:07.000\nkept\n",
+            0,
+        )
+        .unwrap();
+        assert_eq!(segments.len(), 1);
+        assert_eq!(segments[0].text, "kept");
+        assert!(segments[0].end_ms >= segments[0].start_ms);
+    }
+
+    #[test]
+    fn a_vtt_hour_that_does_not_fit_is_skipped() {
+        let segments = parse_vtt_segments_with_offset(
+            "mic",
+            "WEBVTT\n\n18446744073709551615:00:00.000 --> 18446744073709551615:00:01.000\nHi\n",
+            0,
+        )
+        .unwrap();
+        assert!(segments.is_empty());
+    }
+
+    #[test]
+    fn an_inverted_mic_line_does_not_rewind_the_measure() {
+        use super::{AudioVerdict, MicAudio, TimelinePlan};
+        use crate::loudness::Loudness;
+        use crate::timeline::TrackPlacement;
+
+        let mic = Loudness::from_frames(vec![0.1; 100]);
+        let timeline = TimelinePlan {
+            call: TrackPlacement::default(),
+            mic: TrackPlacement::default(),
+            fallback: None,
+            mic_part_spans: vec![(0, 10_000)],
+        };
+        let segments = vec![TranscriptSegment {
+            start_ms: 5_000,
+            end_ms: 1_000,
+            track: "mic",
+            text: "backwards".to_string(),
+        }];
+        let audio = MicAudio::measure(&segments, &timeline, Some(&mic), None, None);
+        assert_eq!(audio.verdict(&segments[0]), AudioVerdict::Unsure);
     }
 
     #[test]
