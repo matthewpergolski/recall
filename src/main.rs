@@ -417,6 +417,25 @@ struct ChatOptions {
     agent: String,
 }
 
+fn resolve_cli_session(
+    storage_dir: Option<PathBuf>,
+    target: Option<PathBuf>,
+) -> Result<PathBuf, String> {
+    match target {
+        Some(path) => {
+            session_from_arg(storage_dir.as_deref(), &path).map_err(|error| error.to_string())
+        }
+        None => {
+            let storage_dir =
+                storage_dir
+                    .unwrap_or(default_storage_dir().map_err(|error| {
+                        format!("Failed to resolve storage directory: {error}")
+                    })?);
+            latest_session(&storage_dir).map_err(|error| error.to_string())
+        }
+    }
+}
+
 fn parse_chat_options(args: Vec<String>, tui_defaults: &TuiOptions) -> Result<ChatOptions, String> {
     let mut target: Option<Option<PathBuf>> = None;
     let mut storage_dir = tui_defaults.storage_dir.clone();
@@ -463,18 +482,7 @@ fn parse_chat_options(args: Vec<String>, tui_defaults: &TuiOptions) -> Result<Ch
         )
     })?;
 
-    let session_path =
-        match target.unwrap_or(None) {
-            Some(path) => session_from_arg(storage_dir.as_deref(), &path)
-                .map_err(|error| error.to_string())?,
-            None => {
-                let storage_dir = storage_dir
-                    .unwrap_or(default_storage_dir().map_err(|error| {
-                        format!("Failed to resolve storage directory: {error}")
-                    })?);
-                latest_session(&storage_dir).map_err(|error| error.to_string())?
-            }
-        };
+    let session_path = resolve_cli_session(storage_dir, target.unwrap_or(None))?;
 
     if !is_session_dir(&session_path) {
         return Err(format!(
@@ -849,18 +857,7 @@ fn parse_open_args(
         }
     }
 
-    let session_path =
-        match target.unwrap_or(None) {
-            Some(path) => session_from_arg(storage_dir.as_deref(), &path)
-                .map_err(|error| error.to_string())?,
-            None => {
-                let storage_dir = storage_dir
-                    .unwrap_or(default_storage_dir().map_err(|error| {
-                        format!("Failed to resolve storage directory: {error}")
-                    })?);
-                latest_session(&storage_dir).map_err(|error| error.to_string())?
-            }
-        };
+    let session_path = resolve_cli_session(storage_dir, target.unwrap_or(None))?;
 
     Ok(OpenCommandOptions {
         session_path,
@@ -911,21 +908,8 @@ fn parse_session_document_args(
         }
     }
 
-    match target.unwrap_or(None) {
-        Some(path) => session_from_arg(storage_dir.as_deref(), &path)
-            .map(|path| (path, output_path))
-            .map_err(|error| error.to_string()),
-        None => {
-            let storage_dir =
-                storage_dir
-                    .unwrap_or(default_storage_dir().map_err(|error| {
-                        format!("Failed to resolve storage directory: {error}")
-                    })?);
-            latest_session(&storage_dir)
-                .map(|path| (path, output_path))
-                .map_err(|error| error.to_string())
-        }
-    }
+    let session_path = resolve_cli_session(storage_dir, target.unwrap_or(None))?;
+    Ok((session_path, output_path))
 }
 
 fn parse_leading_tui_defaults(args: Vec<String>) -> Result<(TuiOptions, Vec<String>), String> {

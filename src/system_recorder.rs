@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
-use crate::session::{logs_dir, state_dir};
+use crate::capture_sources::{helper_binary, helper_stderr};
+use crate::session::state_dir;
 
 pub fn stop_system_path(session_dir: &Path) -> PathBuf {
     state_dir(session_dir).join("stop-system")
@@ -28,9 +29,6 @@ pub struct SystemEvent {
     pub text: Option<String>,
     #[serde(default)]
     pub volatile: Option<bool>,
-    #[serde(default)]
-    #[allow(dead_code)]
-    pub revision: Option<u64>,
 }
 
 pub struct SystemRecorder {
@@ -175,29 +173,6 @@ fn spawn_helper(
     }
 
     command.spawn()
-}
-
-fn helper_stderr(session_dir: &Path, file_name: &str) -> Stdio {
-    let dir = logs_dir(session_dir);
-    if fs::create_dir_all(&dir).is_err() {
-        return Stdio::null();
-    }
-    fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(dir.join(file_name))
-        .map(Stdio::from)
-        .unwrap_or_else(|_| Stdio::null())
-}
-
-fn helper_binary(helper_dir: &Path) -> Option<PathBuf> {
-    [
-        helper_dir.join(".build/debug/recall-capture"),
-        helper_dir.join(".build/arm64-apple-macosx/debug/recall-capture"),
-        helper_dir.join(".build/x86_64-apple-macosx/debug/recall-capture"),
-    ]
-    .into_iter()
-    .find(|path| path.exists())
 }
 
 #[cfg(test)]

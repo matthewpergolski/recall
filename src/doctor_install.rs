@@ -242,12 +242,7 @@ fn commits_match(build: &str, head: &str) -> bool {
 
 /// The three debug helper paths under a checkout's `capture-helper`.
 pub fn helper_candidate_paths(checkout: &Path) -> Vec<PathBuf> {
-    let helper_dir = checkout.join("capture-helper");
-    vec![
-        helper_dir.join(".build/debug/recall-capture"),
-        helper_dir.join(".build/arm64-apple-macosx/debug/recall-capture"),
-        helper_dir.join(".build/x86_64-apple-macosx/debug/recall-capture"),
-    ]
+    crate::capture_sources::capture_helper_candidates(&checkout.join("capture-helper"))
 }
 
 pub fn existing_helpers(checkout: &Path) -> Vec<PathBuf> {

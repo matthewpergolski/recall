@@ -14,8 +14,8 @@ use crate::citations::{
     TranscriptLine,
 };
 use crate::session::{
-    analysis_dir, default_storage_dir, list_sessions, markers_path, metadata_path, notes_path,
-    read_session_title, session_entries, session_from_arg,
+    analysis_dir, markers_path, metadata_path, notes_path, read_session_title,
+    resolve_named_or_latest, session_entries, unique_session_path,
 };
 use crate::transcription::LEFT_OUT_NOTE_START;
 
@@ -396,22 +396,11 @@ pub fn known_agents() -> Vec<&'static str> {
 }
 
 fn resolve_session_path(options: &AnalyzeOptions) -> io::Result<PathBuf> {
-    match &options.target {
-        AnalyzeTarget::Session(path) => session_from_arg(options.storage_dir.as_deref(), path),
-        AnalyzeTarget::Latest => {
-            let storage_dir = match &options.storage_dir {
-                Some(path) => path.clone(),
-                None => default_storage_dir()?,
-            };
-            let sessions = list_sessions(&storage_dir)?;
-            sessions.into_iter().next().ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!("No Recall sessions found in {}", storage_dir.display()),
-                )
-            })
-        }
-    }
+    let session = match &options.target {
+        AnalyzeTarget::Session(path) => Some(path.as_path()),
+        AnalyzeTarget::Latest => None,
+    };
+    resolve_named_or_latest(options.storage_dir.as_deref(), session)
 }
 
 fn agent_profile(agent: &str) -> Option<AgentProfile> {
@@ -935,21 +924,6 @@ fn compact_timestamp_to_iso(name: &str) -> Option<String> {
         Some(zone) => Some(format!("{iso}-{zone}")),
         None => Some(iso),
     }
-}
-
-fn unique_session_path(parent: &Path, base_name: &str) -> PathBuf {
-    let mut candidate = parent.join(base_name);
-    if !candidate.exists() {
-        return candidate;
-    }
-
-    for index in 2.. {
-        candidate = parent.join(format!("{base_name}-{index}"));
-        if !candidate.exists() {
-            return candidate;
-        }
-    }
-    unreachable!("loop returns once a unique session path is found")
 }
 
 fn title_slug(title: &str) -> String {
