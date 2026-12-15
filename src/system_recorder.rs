@@ -37,6 +37,9 @@ pub struct SystemRecorder {
     child: Child,
     stop_file: PathBuf,
     receiver: Receiver<SystemEvent>,
+    /// Test harnesses are `sleep` children. Stop them immediately.
+    #[cfg(test)]
+    fast_stop: bool,
 }
 
 impl SystemRecorder {
@@ -68,7 +71,36 @@ impl SystemRecorder {
             child,
             stop_file,
             receiver,
+            #[cfg(test)]
+            fast_stop: false,
         })
+    }
+
+    /// A live child and a channel, so tests can push events without the Swift helper.
+    #[cfg(test)]
+    pub(crate) fn harness() -> (Self, std::sync::mpsc::Sender<SystemEvent>) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let child = Command::new("sleep")
+            .arg("120")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("sleep for call harness");
+        let (sender, receiver) = mpsc::channel();
+        let stop_file =
+            std::env::temp_dir().join(format!("recall-call-harness-{}-{id}", std::process::id()));
+        (
+            Self {
+                child,
+                stop_file,
+                receiver,
+                fast_stop: true,
+            },
+            sender,
+        )
     }
 
     pub fn respawn(
@@ -110,6 +142,16 @@ impl SystemRecorder {
     }
 
     pub fn stop(&mut self) -> io::Result<()> {
+        #[cfg(test)]
+        if self.fast_stop {
+            if self.child.try_wait()?.is_none() {
+                self.child.kill()?;
+                let _ = self.child.wait();
+            }
+            let _ = fs::remove_file(&self.stop_file);
+            return Ok(());
+        }
+
         if self.child.try_wait()?.is_some() {
             let _ = fs::remove_file(&self.stop_file);
             return Ok(());
