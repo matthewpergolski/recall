@@ -4074,29 +4074,44 @@ impl App {
         }
         match self.state {
             CaptureState::Ready => "No session yet. Enter starts the take.".to_string(),
-            CaptureState::Recording if self.mic_muted && self.call_is_live() => {
-                "Mic file is silence. Call file is still recording.".to_string()
-            }
-            CaptureState::Recording if self.call_is_silent() => {
-                "Call is silent. Mic is still recording.".to_string()
-            }
-            CaptureState::Recording if self.mic_muted => {
-                "Mic file is silence. Call file is still recording.".to_string()
-            }
-            CaptureState::Recording => {
-                let take = self.take_index.max(1);
-                format!(
-                    "Writing audio/{} and audio/{}.",
-                    AudioTrack::Mic.segment_name(take),
-                    AudioTrack::Call.segment_name(take)
-                )
-            }
+            CaptureState::Recording => self.recording_now_line(),
             CaptureState::Ended if self.append_next => {
                 "Audio finalized. Enter records another take in this session.".to_string()
             }
             CaptureState::Ended => {
                 "Audio finalized. Enter starts a new session folder.".to_string()
             }
+        }
+    }
+
+    /// Decisions copy uses the same live-or-silent facts as the status sentence.
+    /// A missing call recorder is not described as a call file.
+    fn recording_now_line(&self) -> String {
+        let take = self.take_index.max(1);
+        let mic_file = AudioTrack::Mic.segment_name(take);
+        let call_file = AudioTrack::Call.segment_name(take);
+        let mic_on = self.mic_recorder.is_some();
+
+        if self.mic_muted && self.call_is_live() {
+            return "Mic file is silence. Call file is still recording.".to_string();
+        }
+        if self.mic_muted && self.call_is_silent() {
+            return "Mic file is silence. Call is silent.".to_string();
+        }
+        if self.mic_muted {
+            return "Mic file is silence.".to_string();
+        }
+        if self.call_is_silent() && mic_on {
+            return "Call is silent. Mic is still recording.".to_string();
+        }
+        if self.call_is_silent() {
+            return "Call is silent.".to_string();
+        }
+        match (mic_on, self.system_recorder.is_some()) {
+            (true, true) => format!("Writing audio/{mic_file} and audio/{call_file}."),
+            (true, false) => format!("Writing audio/{mic_file}."),
+            (false, true) => format!("Writing audio/{call_file}."),
+            (false, false) => "No capture file is recording.".to_string(),
         }
     }
 
@@ -7687,5 +7702,37 @@ mod tests {
                 grid[footer]
             );
         }
+    }
+
+    #[test]
+    fn muted_without_a_call_recorder_does_not_claim_the_call_file_is_recording() {
+        let mut app = pinned_app();
+        app.state = CaptureState::Recording;
+        app.mic_muted = true;
+        app.system_recorder = None;
+        app.system_capture_failed = true;
+        let (mic, _mic_tx) = MicRecorder::harness();
+        app.mic_recorder = Some(mic);
+
+        let line = app.now_line();
+        assert!(
+            !line.to_ascii_lowercase().contains("call file"),
+            "mute with no call recorder must not say a call file is recording: {line}"
+        );
+        assert!(
+            !line.contains("call-"),
+            "mute with no call recorder must not name a call segment: {line}"
+        );
+
+        app.mic_muted = false;
+        let writing = app.now_line();
+        assert!(
+            !writing.contains("call-"),
+            "a missing call helper must not be named as a call file: {writing}"
+        );
+        assert!(
+            writing.contains("mic-001.m4a"),
+            "the mic file that is actually open should still be named: {writing}"
+        );
     }
 }
