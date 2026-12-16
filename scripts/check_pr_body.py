@@ -10,9 +10,9 @@ Required headings, in order:
   ## How to test
   ## Review
 
-Also requires a ```mermaid fence, bare Implementer and Reviewer names,
-an End-to-end command and result, and a Head SHA. Fails on Cursor agent
-footer markers and versioned model ids.
+Also requires a ```mermaid fence, an End-to-end command and result, and a
+Head SHA. Fails when the body names an AI tool or model, and on agent
+footer markers. Implementer and Reviewer lines are not required.
 
 Usage:
   python3 scripts/check_pr_body.py [PATH] --head SHA

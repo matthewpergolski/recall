@@ -1,22 +1,16 @@
-"""Review and How to test rules for a Recall pull request body."""
+"""Head SHA and How to test rules for a Recall pull request body."""
 
 from __future__ import annotations
 
 import re
 
 _SECTION = re.compile(r"^## ([^\n]+)\s*$", re.M)
-_BARE_MODEL = re.compile(
-    r"(?i)^(Grok|Claude|GPT|Gemini|Composer|Codex)(?:[ ]+[A-Za-z0-9.]+)+$"
-)
-_IMPL = re.compile(r"(?mi)^[ \t>*-]*Implementer:\s*(.+?)\s*$")
-_REVIEWER = re.compile(r"(?mi)^[ \t>*-]*Reviewer:\s*(.+?)\s*$")
 _HEAD_LINE = re.compile(r"(?mi)^[ \t>*-]*Head:\s*`?([0-9a-fA-F]{40})`?\s*$")
 _TOP_BULLET = re.compile(r"^[ \t]*[-*][ \t]+([^:]+):\s*(.*)$")
 _SKIP_RESULT = re.compile(
     r"(?i)^(not run|not needed|not tested|skipped|pending|todo|tbd|n/?a|none)\b"
 )
 _WHY_SPLIT = (" — ", " - ", " -- ")
-_FAMILIES = ("grok", "claude", "gpt", "gemini", "composer", "codex")
 
 
 def review_errors(text: str, head: str | None) -> list[str]:
@@ -24,22 +18,6 @@ def review_errors(text: str, head: str | None) -> list[str]:
     if not review:
         return []
     errors: list[str] = []
-    impl_match = _IMPL.search(review)
-    rev_match = _REVIEWER.search(review)
-    impl = _name_from(impl_match.group(1)) if impl_match else None
-    reviewer = _name_from(rev_match.group(1)) if rev_match else None
-    if impl is None:
-        errors.append(
-            "Review section needs an Implementer line with a bare model name "
-            "such as Grok 4.7. Fix: add `Implementer: <model>`."
-        )
-    if reviewer is None:
-        errors.append(
-            "Review section needs a Reviewer line with a bare model name "
-            "such as Claude Opus 4.6. Fix: add `Reviewer: <model>`."
-        )
-    if impl and reviewer and impl.casefold() == reviewer.casefold():
-        errors.extend(_same_model_errors(review, impl))
     head_match = _HEAD_LINE.search(review)
     if not head_match:
         errors.append(
@@ -74,53 +52,6 @@ def _section(text: str, title: str) -> str:
     if nxt:
         rest = rest[: nxt.start()]
     return rest
-
-
-def _name_from(value: str) -> str | None:
-    # Imported lazily so this module and pr_body_rules do not import each other at load.
-    from pr_body_rules import _MODEL_ID
-
-    cleaned = value.strip().strip("`").strip()
-    if not cleaned or _MODEL_ID.search(cleaned):
-        return None
-    if cleaned.casefold() == "pending":
-        return "pending"
-    if _BARE_MODEL.match(cleaned):
-        return re.sub(r"\s+", " ", cleaned)
-    return None
-
-
-def _same_model_errors(review: str, impl: str) -> list[str]:
-    errors: list[str] = []
-    low = review.casefold()
-    if "fresh agent" not in low:
-        errors.append(
-            "Implementer and Reviewer are the same model. "
-            "The Review section must say this was a fresh agent. "
-            "Fix: name the other models you tried, why each was unavailable, "
-            "and say the reviewer was a fresh agent, not the implementing agent."
-        )
-    if "not the implementing agent" not in low and "never the implementing agent" not in low:
-        errors.append(
-            "Implementer and Reviewer are the same model. "
-            "The Review section must say the reviewer was not the implementing agent."
-        )
-    family = impl.split()[0].casefold()
-    if not any(re.search(rf"\b{name}\b", review, re.I) for name in _FAMILIES if name != family):
-        errors.append(
-            "Implementer and Reviewer are the same model. "
-            "Name the other models you tried."
-        )
-    if not re.search(
-        r"unavailable|refused|quota|rate limit|could not|couldn't|not available",
-        review,
-        re.I,
-    ):
-        errors.append(
-            "Implementer and Reviewer are the same model. "
-            "Say why the other models were unavailable."
-        )
-    return errors
 
 
 def _entries(section: str) -> dict[str, list[str]]:
