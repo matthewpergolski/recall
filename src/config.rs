@@ -651,6 +651,43 @@ mod tests {
     }
 
     #[test]
+    fn command_arrays_and_inline_tables_are_refused() {
+        let array = RecallConfig::parse(
+            r#"
+            [analysis.claude]
+            command = ["claude-bedrock"]
+            "#,
+        );
+        let array_launch = array.analysis.launches.get("claude");
+        assert!(array_launch.command.is_none());
+        let array_error = array_launch.error.expect("array command is refused");
+        assert!(
+            array_error.contains("array or inline table"),
+            "{array_error}"
+        );
+        assert!(
+            array_error.contains("one `command` string"),
+            "{array_error}"
+        );
+        assert!(!array_error.contains("claude-bedrock"), "{array_error}");
+
+        let table = RecallConfig::parse(
+            r#"
+            [analysis.claude]
+            command = { wrapper = "claude-bedrock" }
+            "#,
+        );
+        let table_launch = table.analysis.launches.get("claude");
+        assert!(table_launch.command.is_none());
+        let table_error = table_launch.error.expect("inline table command is refused");
+        assert!(
+            table_error.contains("array or inline table"),
+            "{table_error}"
+        );
+        assert!(!table_error.contains("claude-bedrock"), "{table_error}");
+    }
+
+    #[test]
     fn quoted_bracket_token_is_one_argument() {
         let config = RecallConfig::parse(
             r#"

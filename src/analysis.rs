@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::agent_launch::{
-    assemble_launch, command_from_prepared, process_env_lookup, AgentLaunchConfig, EnvFault,
-    PreparedCommand, BUILTIN_AGENTS,
+    assemble_launch, command_from_prepared, missing_program_message, process_env_lookup,
+    program_is_available, AgentLaunchConfig, EnvFault, PreparedCommand, BUILTIN_AGENTS,
 };
 use crate::audio::{
     generation_is_current, lock_session_publish, read_capture_progress, session_folder_is_sticky,
@@ -110,11 +110,10 @@ struct AgentProfile {
 }
 
 /// Interactive CLI launch plan for post-call chat (not headless analyze).
-/// Follow-up PRs spawn from this profile; kept public ahead of those callers.
 ///
-/// `args` may still contain the literal `{prompt}` token. Spawn must call
-/// [`chat_argv`] so the briefing is substituted; do not pass `args` to
-/// `Command` unchanged.
+/// `args` may still contain the literal `{prompt}` token. Spawn calls
+/// [`prepare_chat_command`], which substitutes the briefing and applies
+/// configured launch lines. Do not pass `args` to `Command` unchanged.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatLaunchProfile {
     pub command: &'static str,
@@ -295,6 +294,10 @@ pub fn analyze(options: &AnalyzeOptions) -> io::Result<AnalyzeResult> {
     )?;
     let prompt_path = debug_dir.join("prompt.md");
     fs::write(&prompt_path, &prompt)?;
+
+    if let Some(error) = &options.launch.error {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, error.clone()));
+    }
 
     if options.dry_run {
         return Ok(AnalyzeResult {
@@ -565,6 +568,12 @@ fn run_agent_with_lookup(
 }
 
 fn capture_agent_output(prepared: &PreparedCommand) -> io::Result<String> {
+    if !program_is_available(&prepared.program) {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            missing_program_message(&prepared.program),
+        ));
+    }
     let output = command_from_prepared(prepared)
         .stdin(Stdio::null())
         .stderr(Stdio::piped())
@@ -1842,7 +1851,6 @@ mod tests {
                 "AWS_REGION".to_string(),
                 "$AWS_REGION_UNSET_FOR_DRY_RUN".to_string(),
             )],
-            error: Some("refused bracket form".to_string()),
             ..super::AgentLaunchConfig::default()
         };
         let result = super::analyze(&super::AnalyzeOptions {
@@ -1858,6 +1866,54 @@ mod tests {
         assert!(result.dry_run);
         assert!(result.raw_output_path.is_none());
         let _ = fs::remove_dir_all(session_dir);
+    }
+
+    #[test]
+    fn dry_run_refuses_a_command_array() {
+        let session_dir = session_with_transcript(
+            "dry-command-array",
+            "# Sync\n\n- [00:01.000 - 00:02.000] **mic:** Hello there everyone.\n",
+        );
+        let config = crate::config::RecallConfig::parse(
+            r#"
+            [analysis.claude]
+            command = ["claude-bedrock"]
+            "#,
+        );
+        let error = super::analyze(&super::AnalyzeOptions {
+            target: super::AnalyzeTarget::Session(session_dir.clone()),
+            storage_dir: None,
+            agent: "claude".to_string(),
+            preset: "general".to_string(),
+            dry_run: true,
+            generation: None,
+            launch: config.analysis.launches.get("claude"),
+        })
+        .unwrap_err();
+        let text = error.to_string();
+        assert!(text.contains("array or inline table"), "{text}");
+        assert!(!text.contains("claude-bedrock"), "{text}");
+        assert!(!text.contains("os error"), "{text}");
+        let _ = fs::remove_dir_all(session_dir);
+    }
+
+    #[test]
+    fn missing_wrapper_is_named_before_spawn() {
+        let launch = super::AgentLaunchConfig {
+            command: Some("/no/such/recall-missing-wrapper".to_string()),
+            ..super::AgentLaunchConfig::default()
+        };
+        let error = super::run_agent(
+            "claude",
+            &launch,
+            "PROMPT",
+            std::path::Path::new("TRANSCRIPT"),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        let text = error.to_string();
+        assert!(text.contains("/no/such/recall-missing-wrapper"), "{text}");
+        assert!(!text.contains("os error"), "{text}");
     }
 
     #[test]

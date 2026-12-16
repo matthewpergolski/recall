@@ -97,6 +97,10 @@ pub fn apply_agent_launch_line(
     value: &str,
 ) {
     if key == "command" {
+        if is_bracket_value(value) {
+            refuse_bracket(config, agent);
+            return;
+        }
         if let Some(token) = launch_token(value) {
             config.command = Some(token);
         }
@@ -143,7 +147,7 @@ pub fn apply_agent_launch_line(
 fn refuse_bracket(config: &mut AgentLaunchConfig, agent: &str) {
     if config.error.is_none() {
         config.error = Some(format!(
-            "{agent}: value cannot be an array or inline table. Use one `arg` line per token and one `env.<NAME>` line per variable."
+            "{agent}: value cannot be an array or inline table. Use one `command` string, one `arg` line per token, and one `env.<NAME>` line per variable."
         ));
     }
 }
