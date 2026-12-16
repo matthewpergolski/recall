@@ -1,0 +1,21 @@
+dir /var/folders/50/cmvlyf1x0jxfqm3s7khyhbt40000gn/T//recall-verify.dDbAsW/storage
+dir /var/folders/50/cmvlyf1x0jxfqm3s7khyhbt40000gn/T//recall-verify.dDbAsW/storage/797387838246-2026-12-16_1153-ct-verify-take
+dir /var/folders/50/cmvlyf1x0jxfqm3s7khyhbt40000gn/T//recall-verify.dDbAsW/storage/797387838246-2026-12-16_1153-ct-verify-take/.recall
+dir /var/folders/50/cmvlyf1x0jxfqm3s7khyhbt40000gn/T//recall-verify.dDbAsW/storage/797387838246-2026-12-16_1153-ct-verify-take/.recall/logs
+file 0 /var/folders/50/cmvlyf1x0jxfqm3s7khyhbt40000gn/T//recall-verify.dDbAsW/storage/797387838246-2026-12-16_1153-ct-verify-take/.recall/logs/call.log
+file 98 /var/folders/50/cmvlyf1x0jxfqm3s7khyhbt40000gn/T//recall-verify.dDbAsW/storage/797387838246-2026-12-16_1153-ct-verify-take/.recall/logs/mic.log
+file 74 /var/folders/50/cmvlyf1x0jxfqm3s7khyhbt40000gn/T//recall-verify.dDbAsW/storage/797387838246-2026-12-16_1153-ct-verify-take/.recall/markers.md
+file 510 /var/folders/50/cmvlyf1x0jxfqm3s7khyhbt40000gn/T//recall-verify.dDbAsW/storage/797387838246-2026-12-16_1153-ct-verify-take/.recall/metadata.json
+file 82 /var/folders/50/cmvlyf1x0jxfqm3s7khyhbt40000gn/T//recall-verify.dDbAsW/storage/797387838246-2026-12-16_1153-ct-verify-take/.recall/notes.md
+dir /var/folders/50/cmvlyf1x0jxfqm3s7khyhbt40000gn/T//recall-verify.dDbAsW/storage/797387838246-2026-12-16_1153-ct-verify-take/.recall/state
+file 91 /var/folders/50/cmvlyf1x0jxfqm3s7khyhbt40000gn/T//recall-verify.dDbAsW/storage/797387838246-2026-12-16_1153-ct-verify-take/.recall/state/capture.json
+dir /var/folders/50/cmvlyf1x0jxfqm3s7khyhbt40000gn/T//recall-verify.dDbAsW/storage/797387838246-2026-12-16_1153-ct-verify-take/.recall/timeline
+file 93 /var/folders/50/cmvlyf1x0jxfqm3s7khyhbt40000gn/T//recall-verify.dDbAsW/storage/797387838246-2026-12-16_1153-ct-verify-take/.recall/timeline/call-001.m4a.json
+file 91 /var/folders/50/cmvlyf1x0jxfqm3s7khyhbt40000gn/T//recall-verify.dDbAsW/storage/797387838246-2026-12-16_1153-ct-verify-take/.recall/timeline/mic-001.m4a.json
+dir /var/folders/50/cmvlyf1x0jxfqm3s7khyhbt40000gn/T//recall-verify.dDbAsW/storage/797387838246-2026-12-16_1153-ct-verify-take/audio
+file 62388 /var/folders/50/cmvlyf1x0jxfqm3s7khyhbt40000gn/T//recall-verify.dDbAsW/storage/797387838246-2026-12-16_1153-ct-verify-take/audio/call-001.m4a
+file 62388 /var/folders/50/cmvlyf1x0jxfqm3s7khyhbt40000gn/T//recall-verify.dDbAsW/storage/797387838246-2026-12-16_1153-ct-verify-take/audio/call.m4a
+file 87571 /var/folders/50/cmvlyf1x0jxfqm3s7khyhbt40000gn/T//recall-verify.dDbAsW/storage/797387838246-2026-12-16_1153-ct-verify-take/audio/mic-001.m4a
+file 87571 /var/folders/50/cmvlyf1x0jxfqm3s7khyhbt40000gn/T//recall-verify.dDbAsW/storage/797387838246-2026-12-16_1153-ct-verify-take/audio/mic.m4a
+file 556 /var/folders/50/cmvlyf1x0jxfqm3s7khyhbt40000gn/T//recall-verify.dDbAsW/storage/797387838246-2026-12-16_1153-ct-verify-take/meeting.md
+file 107 /var/folders/50/cmvlyf1x0jxfqm3s7khyhbt40000gn/T//recall-verify.dDbAsW/storage/797387838246-2026-12-16_1153-ct-verify-take/transcript.md
