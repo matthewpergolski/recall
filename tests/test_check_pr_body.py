@@ -90,6 +90,16 @@ class CheckPrBodyTests(unittest.TestCase):
                 self.assertIn(name, name_errors[0])
                 self.assertIn("Fix:", name_errors[0])
 
+    def test_ordinary_words_are_not_tool_names(self) -> None:
+        for phrase in (
+            "Hide the cursor while recording.",
+            "grok the notes",
+            "message composer",
+        ):
+            with self.subTest(phrase=phrase):
+                body = good_body().replace("- none yet\n", f"- none yet\n\n{phrase}\n")
+                self.assertEqual(self.mod.check_body(body), [], phrase)
+
     def test_several_tool_names_are_one_error(self) -> None:
         body = good_body().replace(
             "- none yet\n",

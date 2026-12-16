@@ -80,13 +80,14 @@ _AI_VALUE = re.compile(
     r")\b"
 )
 # Standalone tool and model names for pull request bodies. A "-" or "/"
-# after Cursor is a branch token (`cursor-...`, `cursor/...`), not a name.
-# Versioned ids such as grok-4 stay on _MODEL_ID.
+# after the capitalized product spelling is a branch token, not a name.
+# Composer, Grok, and Cursor match only in that spelling so ordinary
+# words ("cursor", "composer") stay allowed. Versioned ids stay on _MODEL_ID.
 _AI_TOOL_NAME = re.compile(
     r"(?i)(?<![\w-])(?:"
     r"Claude|Anthropic|ChatGPT|OpenAI|Gemini|Copilot|Codex|"
-    r"cursoragent|Aider|Devin|Composer|Grok|GPT|Llama|Mistral|"
-    r"Cursor(?![\w/-])(?: Agent)?"
+    r"cursoragent|Aider|Devin|(?-i:Composer|Grok)|GPT|Llama|Mistral|"
+    r"(?-i:Cursor)(?![\w/-])(?: Agent)?"
     r")(?![\w-])"
 )
 # Signed-off-by may exist only with the neutral identity.
