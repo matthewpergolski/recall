@@ -23,7 +23,9 @@ use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph, Wrap};
 use ratatui::{DefaultTerminal, Frame};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::agent_launch::{command_from_prepared, missing_program_message, program_is_available};
+use crate::agent_launch::{
+    command_from_prepared, missing_program_message, program_is_available, resolved_program,
+};
 use crate::analysis::{
     analyze, chat_launch_profile, known_agents, maybe_rename_session_dir_for_title,
     prepare_chat_command, saved_overview, AnalysisOverview, AnalyzeOptions, AnalyzeTarget,
@@ -1784,19 +1786,30 @@ impl App {
         terminal: &mut DefaultTerminal,
         plan: ChatHandoffPlan,
     ) -> io::Result<()> {
-        if chat_launch_profile(&plan.agent).is_none() {
+        let Some(profile) = chat_launch_profile(&plan.agent) else {
             self.toast = format!(
                 "Unknown agent '{}'. Use {}.",
                 plan.agent,
                 known_agents().join(", ")
             );
             return Ok(());
+        };
+        let launch = RecallConfig::load().analysis.launches.get(&plan.agent);
+        if let Some(error) = &launch.error {
+            self.toast = error.clone();
+            return Ok(());
+        }
+        // A missing program is reported before a live-capture block, matching
+        // the order this handoff used before launch config.
+        let program = resolved_program(profile.command, &launch);
+        if !program_is_available(&program) {
+            self.toast = missing_program_message(&program);
+            return Ok(());
         }
         if let Some(reason) = live_capture_block_reason(&plan.session_path) {
             self.toast = reason;
             return Ok(());
         }
-        let launch = RecallConfig::load().analysis.launches.get(&plan.agent);
         let prepared = match prepare_chat_command(&plan.agent, &launch, DEFAULT_CHAT_PROMPT) {
             Ok(prepared) => prepared,
             Err(message) => {
@@ -1804,10 +1817,6 @@ impl App {
                 return Ok(());
             }
         };
-        if !program_is_available(&prepared.program) {
-            self.toast = missing_program_message(&prepared.program);
-            return Ok(());
-        }
         if let Err(error) = write_chat_context(&plan.session_path) {
             self.toast = format!("Failed to write chat context: {error}");
             return Ok(());

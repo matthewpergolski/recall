@@ -128,13 +128,15 @@ pub fn apply_agent_launch_line(
         refuse_bracket(config, agent);
         return;
     }
-    let Some(token) = launch_token(value) else {
+    // An empty quoted value is a real binding, so a later line can clear an
+    // earlier one. Arg and command still skip empty tokens.
+    let Some(binding) = env_binding_value(value) else {
         return;
     };
     if let Some(existing) = config.env.iter_mut().find(|(key, _)| key == name) {
-        existing.1 = token;
+        existing.1 = binding;
     } else {
-        config.env.push((name.to_string(), token));
+        config.env.push((name.to_string(), binding));
     }
 }
 
@@ -157,6 +159,12 @@ fn is_env_name(name: &str) -> bool {
         _ => return false,
     }
     chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+/// One env value. Quotes are removed and the text is kept, including an
+/// empty string and spaces at either end. A missing value is skipped.
+fn env_binding_value(value: &str) -> Option<String> {
+    parse_string(value)
 }
 
 /// One argv token. Empty and whitespace-only values are skipped.

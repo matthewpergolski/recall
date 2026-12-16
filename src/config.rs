@@ -603,6 +603,9 @@ mod tests {
             env.AWS_REGION = "$AWS_REGION"
             env.AWS_REGION = "${AWS_REGION}"
             env.EMPTY = ""
+            env.PADDED = "  a  "
+            env.CLEAR = "first"
+            env.CLEAR = ""
             "#,
         );
         assert_eq!(config.editor.as_deref(), Some("code #1"));
@@ -614,7 +617,12 @@ mod tests {
         );
         assert_eq!(
             launch.env,
-            vec![("AWS_REGION".to_string(), "${AWS_REGION}".to_string())]
+            vec![
+                ("AWS_REGION".to_string(), "${AWS_REGION}".to_string()),
+                ("EMPTY".to_string(), String::new()),
+                ("PADDED".to_string(), "  a  ".to_string()),
+                ("CLEAR".to_string(), String::new()),
+            ]
         );
         assert!(launch.error.is_none());
     }
