@@ -23,9 +23,11 @@ use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph, Wrap};
 use ratatui::{DefaultTerminal, Frame};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use crate::agent_launch::{command_from_prepared, missing_program_message, program_is_available};
 use crate::analysis::{
-    analyze, chat_argv, chat_launch_profile, known_agents, maybe_rename_session_dir_for_title,
-    saved_overview, AnalysisOverview, AnalyzeOptions, AnalyzeTarget, DEFAULT_CHAT_PROMPT,
+    analyze, chat_launch_profile, known_agents, maybe_rename_session_dir_for_title,
+    prepare_chat_command, saved_overview, AnalysisOverview, AnalyzeOptions, AnalyzeTarget,
+    DEFAULT_CHAT_PROMPT,
 };
 use crate::audio::{
     acquire_capture_lock, copy_take1_aliases, earlier_takes_are_transcript_only,
@@ -38,6 +40,7 @@ use crate::capture_sources::{
     detect_sources, read_clipboard_text, write_clipboard_image, ClipboardImageOutcome,
     ClipboardTextOutcome, SourceSummary,
 };
+use crate::config::RecallConfig;
 use crate::mic_recorder::{clear_mute_mic, set_mute_mic, stop_mic_path, MicRecorder};
 use crate::session::{
     append_session_marker, append_session_note, append_session_note_with_images,
@@ -244,15 +247,6 @@ fn chat_handoff_after_restore(agent: &str, session_id: &str) -> Vec<ChatHandoffA
 fn emit_chat_privacy_warning(out: &mut impl Write, warning: &str) -> io::Result<()> {
     writeln!(out, "{warning}")?;
     out.flush()
-}
-
-fn command_on_path(name: &str) -> bool {
-    let Some(path) = std::env::var_os("PATH") else {
-        return false;
-    };
-    std::env::split_paths(&path)
-        .map(|dir| dir.join(name))
-        .any(|candidate| candidate.exists())
 }
 
 pub fn run_with_options(options: TuiOptions) -> io::Result<TuiExit> {
@@ -1790,23 +1784,28 @@ impl App {
         terminal: &mut DefaultTerminal,
         plan: ChatHandoffPlan,
     ) -> io::Result<()> {
-        let Some(profile) = chat_launch_profile(&plan.agent) else {
+        if chat_launch_profile(&plan.agent).is_none() {
             self.toast = format!(
                 "Unknown agent '{}'. Use {}.",
                 plan.agent,
                 known_agents().join(", ")
             );
             return Ok(());
-        };
-        if !command_on_path(profile.command) {
-            self.toast = format!(
-                "Missing `{command}` on PATH. Install it, or run recall agents doctor.",
-                command = profile.command
-            );
-            return Ok(());
         }
         if let Some(reason) = live_capture_block_reason(&plan.session_path) {
             self.toast = reason;
+            return Ok(());
+        }
+        let launch = RecallConfig::load().analysis.launches.get(&plan.agent);
+        let prepared = match prepare_chat_command(&plan.agent, &launch, DEFAULT_CHAT_PROMPT) {
+            Ok(prepared) => prepared,
+            Err(message) => {
+                self.toast = message;
+                return Ok(());
+            }
+        };
+        if !program_is_available(&prepared.program) {
+            self.toast = missing_program_message(&prepared.program);
             return Ok(());
         }
         if let Err(error) = write_chat_context(&plan.session_path) {
@@ -1832,11 +1831,7 @@ impl App {
                     }
                 }
                 ChatHandoffAfterRestore::Spawn => {
-                    let argv = chat_argv(&profile, DEFAULT_CHAT_PROMPT);
-                    let mut command = Command::new(&argv[0]);
-                    if argv.len() > 1 {
-                        command.args(&argv[1..]);
-                    }
+                    let mut command = command_from_prepared(&prepared);
                     command
                         .current_dir(&plan.session_path)
                         .stdin(Stdio::inherit())
@@ -1855,7 +1850,7 @@ impl App {
             Ok(status) => {
                 self.toast = format!(
                     "`{}` exited with status {}.",
-                    profile.command,
+                    prepared.program,
                     status
                         .code()
                         .map(|code| code.to_string())
@@ -1863,7 +1858,7 @@ impl App {
                 );
             }
             Err(error) => {
-                self.toast = format!("Failed to start `{}`: {error}", profile.command);
+                self.toast = format!("Failed to start `{}`: {error}", prepared.program);
             }
         }
         Ok(())
@@ -3467,6 +3462,7 @@ impl App {
 
         thread::spawn(move || {
             let original_session_path = session_path.clone();
+            let launch = RecallConfig::load().analysis.launches.get(&agent);
             let options = AnalyzeOptions {
                 target: AnalyzeTarget::Session(session_path),
                 storage_dir: None,
@@ -3474,6 +3470,7 @@ impl App {
                 preset,
                 dry_run: false,
                 generation: Some(generation),
+                launch,
             };
             match analyze(&options) {
                 Ok(result) => {

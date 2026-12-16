@@ -21,6 +21,8 @@ Built-in profiles:
 | OpenCode | `opencode run --format json --pure --title Recall analysis --file <transcript.md> <prompt>` | NDJSON events |
 | Pi | `pi --mode json --no-session <prompt>` | NDJSON events |
 
+A configured `arg` list is inserted into the command above. See [Launch flags, wrapper, and environment](#launch-flags-wrapper-and-environment).
+
 Check what is available on your machine:
 
 ```sh
@@ -149,6 +151,37 @@ chunk_seconds = 600
 ```
 
 With this config, plain `recall` starts with consent noted, writes sessions to the configured directory, uses explicit local transcription tools, and auto-analysis is enabled.
+
+## Launch flags, wrapper, and environment
+
+`default_agent` stays a bare built-in name. Flags, a wrapper, and environment variables for one built-in go under `[analysis.<id>]`. The id is `grok`, `cline`, `codex`, `claude`, `opencode`, or `pi`.
+
+```toml
+[analysis]
+default_agent = "claude"
+
+[analysis.claude]
+command = "claude-bedrock"
+arg = "--model"
+arg = "us.anthropic.claude-sonnet-4-5"
+env.CLAUDE_CODE_USE_BEDROCK = "1"
+env.AWS_REGION = "$AWS_REGION"
+env.AWS_BEARER_TOKEN_BEDROCK = "${AWS_BEARER_TOKEN_BEDROCK}"
+```
+
+`command` is optional. When it is set, Recall runs that program instead of the built-in name and still uses that agent's arguments and JSON parser. The value is one path or one name on `PATH`. It is not split on spaces. One `command` line covers analysis and chat. The last line wins.
+
+Each `arg` line is one argument, in file order. Recall inserts those tokens after a leading `exec` or `run`, and before the rest of its own arguments otherwise. Analysis keeps its JSON flags. Chat uses the same tokens and does not gain those flags. A token equal to `{prompt}` is not replaced. Put a secret in an `env.` line, not in `arg`.
+
+`env.NAME` sets that variable on the child for analysis and for chat. `$$` is a literal `$`. `$NAME` and `${NAME}` expand from Recall's environment when the agent starts. An unset name fails the launch before the process starts. The error names the variable and does not print its value. A name set to an empty string is passed as empty. Recall does not clear the rest of the environment. `recall analyze --dry-run` does not expand these lines.
+
+`#` starts a comment outside quotes, so quote a value that contains `#`. One `arg` line per token. An array or an inline table is refused.
+
+A section named for anything other than the six built-ins is ignored. Recall prints one warning and does not register that name.
+
+`recall agents doctor` and the chat missing-program check look up `command` when it is set, and the built-in name when it is not. A command that contains `/` is a filesystem path. The doctor line still shows the built-in id.
+
+With no `[analysis.grok]` section, `default_agent = "grok"` launches the same commands as before.
 
 CLI flags override config:
 
