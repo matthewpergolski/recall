@@ -1,0 +1,210 @@
+#!/usr/bin/env bash
+# Isolated Recall verification driver. See ../SKILL.md.
+# Disposable --storage only. Does not read or write the user's sessions/.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck disable=SC1091
+source "$SCRIPT_DIR/common.sh"
+
+usage() {
+  cat <<'EOF'
+Usage:
+  verify-recall init
+  verify-recall build
+  verify-recall doctor
+  verify-recall launch-tui --title "Verify take"
+  verify-recall send-key <key>
+  verify-recall pid
+  verify-recall wait session|audio|exit
+  verify-recall recall -- <recall-args>
+  verify-recall sources
+  verify-recall capture record-take
+  verify-recall close
+  verify-recall cleanup
+
+Set RECALL_VERIFY_RUN from `verify-recall init` before every later command.
+EOF
+}
+
+cmd_init() {
+  local run_dir
+  local tmp="${TMPDIR:-/tmp}"
+  tmp="${tmp%/}"
+  run_dir="$(mktemp -d "${tmp}/recall-verify.XXXXXX")"
+  RUN="$run_dir"
+  RUN_ID="$(basename "$run_dir")"
+  RUN_DIR="$run_dir"
+  STORAGE="$run_dir/storage"
+  CONFIG_HOME="$run_dir/config"
+  PLACES_FILE="$run_dir/session-places.txt"
+  BINARY="$REPO/target/debug/recall"
+  WINDOW_ID=""
+  TITLE=""
+  EVIDENCE=""
+  RECALL_PID=""
+  mkdir -p "$STORAGE" "$CONFIG_HOME"
+  : >"$PLACES_FILE"
+  save_state
+  printf 'export RECALL_VERIFY_RUN=%q\n' "$RUN_DIR"
+}
+
+cmd_build() {
+  (cd "$REPO" && cargo build)
+  if [[ ! -x "$REPO/capture-helper/.build/debug/recall-capture" \
+     && ! -x "$REPO/capture-helper/.build/arm64-apple-macosx/debug/recall-capture" ]]; then
+    (cd "$REPO" && swift build --package-path capture-helper)
+  fi
+}
+
+cmd_doctor() {
+  need_run
+  prelaunch_ok
+  local out="$RUN_DIR/doctor.txt"
+  isolated_env "$BINARY" doctor >"$out"
+  grep -q 'Recall doctor' "$out" || die "recall doctor missing header"
+  grep -q 'Core tools:' "$out" || die "recall doctor missing core tools"
+  if [[ -n "${WINDOW_ID:-}" ]]; then
+    [[ "$(osascript "$GHOSTTY" exists "$WINDOW_ID")" == "yes" ]] || die "Ghostty window $WINDOW_ID is gone"
+    local pid found
+    pid="$(osascript "$GHOSTTY" pid "$WINDOW_ID" | tr -d '[:space:]')"
+    found="$(find_recall_pid "$pid" || true)"
+    [[ -n "$found" ]] || die "TUI recall pid is not running"
+    RECALL_PID="$found"
+    save_state
+  fi
+  printf 'doctor ok\nversion %s\nstorage %s\n' "$(crate_version)" "$STORAGE"
+  if [[ -n "${WINDOW_ID:-}" ]]; then printf 'window %s pid %s\n' "$WINDOW_ID" "$RECALL_PID"; fi
+}
+
+cmd_launch() {
+  need_run
+  prelaunch_ok
+  [[ -d /Applications/Ghostty.app ]] || die "Ghostty.app is not installed"
+  local title="Verify take"
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --title) title="${2:-}"; shift 2 ;;
+      *) die "unknown launch-tui arg: $1" ;;
+    esac
+  done
+  [[ -n "$title" && "$title" != *"'"* ]] || die "title must be non-empty and contain no single quote"
+  TITLE="$title"
+  local launcher="$RUN_DIR/launch.sh"
+  cat >"$launcher" <<EOF
+#!/bin/sh
+export XDG_CONFIG_HOME=$(printf '%q' "$CONFIG_HOME")
+export RECALL_SESSION_PLACES=$(printf '%q' "$PLACES_FILE")
+cd $(printf '%q' "$REPO")
+exec $(printf '%q' "$BINARY") --storage $(printf '%q' "$STORAGE") --consent provided --no-auto-analyze --no-live-transcript --title $(printf '%q' "$title")
+EOF
+  chmod +x "$launcher"
+  WINDOW_ID="$(osascript "$GHOSTTY" new-window "$launcher" "$REPO" "XDG_CONFIG_HOME=$CONFIG_HOME" "RECALL_SESSION_PLACES=$PLACES_FILE")"
+  WINDOW_ID="$(printf '%s' "$WINDOW_ID" | tr -d '[:space:]')"
+  [[ -n "$WINDOW_ID" ]] || die "Ghostty did not return a window id"
+  save_state
+  local tries=0 pid="" found=""
+  while [[ "$tries" -lt 40 ]]; do
+    pid="$(osascript "$GHOSTTY" pid "$WINDOW_ID" 2>/dev/null | tr -d '[:space:]' || true)"
+    found="$(find_recall_pid "$pid" || true)"
+    if [[ -n "$found" ]]; then
+      RECALL_PID="$found"
+      save_state
+      osascript "$GHOSTTY" label "$WINDOW_ID" "Recall verify" >/dev/null
+      printf 'window %s\npid %s\n' "$WINDOW_ID" "$RECALL_PID"
+      return 0
+    fi
+    tries=$((tries + 1))
+    sleep 0.25
+  done
+  die "recall did not become the foreground process in $WINDOW_ID"
+}
+
+cmd_send_key() {
+  need_run
+  local key="${1:-}"
+  [[ -n "$key" && -n "$WINDOW_ID" ]] || die "send-key needs a key and a launched window"
+  osascript "$GHOSTTY" send-key "$WINDOW_ID" "$key"
+  printf 'sent %s\n' "$key"
+}
+
+cmd_pid() {
+  need_run
+  [[ -n "$WINDOW_ID" ]] || die "no window"
+  osascript "$GHOSTTY" pid "$WINDOW_ID" | tr -d '[:space:]'
+  printf '\n'
+}
+
+cmd_wait() {
+  need_run
+  local what="${1:-}" deadline meta
+  deadline=$((SECONDS + 25))
+  case "$what" in
+    session)
+      while (( SECONDS < deadline )); do
+        meta="$(session_metadata || true)"
+        if [[ -n "$meta" ]]; then
+          dirname "$(dirname "$meta")"
+          return 0
+        fi
+        sleep 0.25
+      done
+      die "no session appeared under $STORAGE"
+      ;;
+    audio)
+      while (( SECONDS < deadline )); do
+        meta="$(first_audio || true)"
+        if [[ -n "$meta" ]]; then
+          printf '%s\n' "$meta"
+          return 0
+        fi
+        sleep 0.25
+      done
+      die "no non-empty audio file under $STORAGE"
+      ;;
+    exit)
+      [[ -n "${RECALL_PID:-}" ]] || die "no recall pid recorded"
+      while (( SECONDS < deadline )); do
+        if ! ps -p "$RECALL_PID" >/dev/null 2>&1; then
+          printf 'exited %s\n' "$RECALL_PID"
+          return 0
+        fi
+        sleep 0.25
+      done
+      die "pid $RECALL_PID still running"
+      ;;
+    *) die "wait needs session, audio, or exit" ;;
+  esac
+}
+
+cmd_recall() {
+  need_run
+  prelaunch_ok
+  [[ "${1:-}" == "--" ]] && shift
+  local arg
+  for arg in "$@"; do
+    [[ "$arg" != "--storage" ]] || die "do not pass --storage; the helper sets it"
+  done
+  isolated_env "$BINARY" --storage "$STORAGE" "$@"
+}
+
+main() {
+  local cmd="${1:-}"
+  [[ -n "$cmd" ]] || { usage; exit 2; }
+  shift
+  case "$cmd" in
+    init) cmd_init "$@" ;;
+    build) cmd_build "$@" ;;
+    doctor) cmd_doctor "$@" ;;
+    launch-tui) cmd_launch "$@" ;;
+    send-key) cmd_send_key "$@" ;;
+    pid) cmd_pid "$@" ;;
+    wait) cmd_wait "$@" ;;
+    recall) cmd_recall "$@" ;;
+    sources|capture|close|cleanup) exec "$SCRIPT_DIR/proof.sh" "$cmd" "$@" ;;
+    -h|--help|help) usage ;;
+    *) usage; exit 2 ;;
+  esac
+}
+
+main "$@"

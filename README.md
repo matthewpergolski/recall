@@ -69,26 +69,32 @@ Optional for agent analysis:
 
 See [docs/DEPENDENCIES.md](docs/DEPENDENCIES.md) for Homebrew and no-Brew setup paths.
 
-## Fresh Clone Quickstart
+## Install and update
 
-Clone the repo:
-
-```sh
-git clone https://github.com/matthewpergolski/recall.git
-cd recall
-```
-
-Install the local `recall` command:
+One command installs Recall on a fresh Mac and updates an older install (including a `0.7.2` binary that only fast-forwards):
 
 ```sh
-cargo install --path . --locked
+curl -fsSL https://raw.githubusercontent.com/matthewpergolski/recall/main/scripts/install.sh | sh
 ```
 
-Or run from the repo without installing:
+The script reads prompts from the controlling terminal (`/dev/tty`), so `curl | sh` can still ask once when a TTY is attached. Without a TTY, pass `--yes`:
 
 ```sh
-cargo run
+curl -fsSL https://raw.githubusercontent.com/matthewpergolski/recall/main/scripts/install.sh | sh -s -- --yes
 ```
+
+The script installs missing tools after one prompt when needed, finds or clones the checkout, repairs unrelated history with one aside-and-clone prompt, builds the Swift helper, and runs `cargo install --path <checkout> --locked --force`. A stale top-level `source_dir` in `~/.config/recall/config.toml` is rewritten. Other config keys and `session-places.txt` stay untouched.
+
+After that binary is installed, `recall update` runs the same checkout repair. It does not install tools and does not clone when no checkout exists. Use `--yes` to answer prompts without a TTY. Use `--repo /path/to/recall` to pick a checkout; that path is written to `source_dir`.
+
+```sh
+recall update
+recall update --verbose
+```
+
+Before the first recording, grant **Microphone** and **System Audio Recording Only** access to the terminal application that will launch Recall. macOS scopes these permissions to the launcher: Apple Terminal, Ghostty, VS Code, and Codex are separate applications. Permission granted to one does not apply to the others. Fully quit and reopen the launcher after changing its permission.
+
+During a short test, play system audio and confirm that Recall's **Call** meter moves. A created `call.m4a` file does not by itself prove that macOS supplied audible system audio.
 
 Check the local setup:
 
@@ -97,18 +103,6 @@ recall doctor
 recall sources
 recall audio-tap-probe
 ```
-
-Before the first recording, grant **Microphone** and **System Audio Recording Only** access to the terminal application that will launch Recall. macOS scopes these permissions to the launcher: Apple Terminal, Ghostty, VS Code, and Codex are separate applications. Permission granted to one does not apply to the others. Fully quit and reopen the launcher after changing its permission.
-
-During a short test, play system audio and confirm that Recall's **Call** meter moves. A created `call.m4a` file does not by itself prove that macOS supplied audible system audio.
-
-After this first installation, update the source checkout and installed command from any directory:
-
-```sh
-recall update
-```
-
-Recall locates its verified source checkout and checks `origin/main`. If the checkout and installed executable already match, it exits with one short message. When an update exists, it fast-forwards safely, runs the Rust tests, builds the Swift helper, and reinstalls the command. A terminal shows a one-row level meter while those steps run. The meter fills as the work advances. After a successful update, Recall prints up to eight new commit subjects, one line each. Older subjects are counted on one line. A pipe, `NO_COLOR`, `TERM=dumb`, or CI uses one plain line per step. Those runs print the same subjects with no pause. Use `recall update --repo /path/to/recall` if automatic discovery cannot find the checkout.
 
 `recall update --verbose` drops the meter and shows each step's command, its full output, and how long it took, with the total at the end. Use it to see why an update is slow.
 
@@ -177,7 +171,7 @@ Start with a session title:
 recall --title "Project sync"
 ```
 
-When you press Enter to end a recording, Recall finalizes audio and starts local transcription automatically. The TUI shows transcript progress and the output path when ready. The header `next:` indicator (toggle with `s`, like consent) chooses what the next Enter does after ENDED: append another take in this folder, or start a new session.
+When you press Enter to end a recording, Recall finalizes audio and starts local transcription automatically. The TUI shows transcript progress and the output path when ready. After the take, the status line says whether the next take appends, and `s` toggles that. The footer shows `s` for append versus new. Append records another numbered take in this folder. New starts a new session folder.
 
 Quitting (`q` / Ctrl+C) leaves transcription and analysis running in the background, then prints a copy-paste resume command. Plain `recall` starts a new session; `recall --resume` reopens the latest folder, and `recall --resume <session-id>` reopens that meeting so Enter can append another take. The session id can be the folder name, the name without its leading 12-digit key, or any part of the name that matches one session. `recall transcribe`, `analyze`, `open`, and `export` take the same ids in place of `latest`.
 
@@ -306,6 +300,7 @@ recall export latest --output ~/Desktop/project-sync.md
 ## TUI Keys
 
 - `c`: toggle consent noted
+- `C`: open post-call chat with the selected agent after a take ends (ignored while recording). Shows one toast that meeting text may leave this machine, then hands the TTY to the agent and restores the ended dashboard when the agent exits. Same session stays selected. Also available as `recall chat [latest|id]`.
 - `Enter`: start recording when idle; end and finalize when recording; continue the same session after it ends
 - `Space`: mute or unmute Recall's microphone track while recording. Zoom/Teams/Meet stay unmuted; call audio keeps recording. Space does not start or end a take.
 - transcript progress starts after recording ends; a continued take re-transcribes the full concatenated audio

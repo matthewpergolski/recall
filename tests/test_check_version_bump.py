@@ -6,7 +6,6 @@ src/ bump, or a Cargo.lock mismatch is accepted.
 
 from __future__ import annotations
 
-import os
 import subprocess
 import tempfile
 import unittest

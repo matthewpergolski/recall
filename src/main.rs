@@ -3,6 +3,7 @@ mod audio;
 mod capture_sources;
 mod citations;
 mod config;
+mod doctor_install;
 mod loudness;
 mod mic_recorder;
 mod places;
@@ -14,18 +15,29 @@ mod transcription;
 mod tui;
 mod update;
 mod update_progress;
+mod update_repair;
 
 use std::env;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
-use analysis::{analyze, known_agents, AnalyzeOptions, AnalyzeTarget};
+use analysis::{
+    analyze, chat_argv, chat_launch_profile, known_agents, AnalyzeOptions, AnalyzeTarget,
+    DEFAULT_CHAT_PROMPT,
+};
+use audio::live_capture_block_reason;
 use capture_sources::{detect_sources, probe_audio_tap};
 use config::{config_path, RecallConfig};
-use session::{
-    default_storage_dir, export_session, faded_text, holds_sessions, latest_session, list_sessions,
-    open_path, primary_document_path, resolve_timezone, resume_hint, session_from_arg,
-    start_session, ConsentMode, StartOptions,
+use doctor_install::{
+    existing_helpers, format_install_doctor_lines, recall_binaries_on_path, HistoryStatus,
+    InstallDoctorInput, SourceDirStatus,
 };
+use session::{
+    default_storage_dir, export_session, faded_text, holds_sessions, is_session_dir,
+    latest_session, list_sessions, open_path, primary_document_path, resolve_timezone, resume_hint,
+    session_from_arg, start_session, write_chat_context, ConsentMode, StartOptions,
+};
+use terminal::stdout_is_live;
 use transcription::{
     find_parakeet_binary, format_bytes, format_model_download_label, parakeet_binary_doctor_level,
     parakeet_model_is_cached, probe_apple_speech_status, resolve_parakeet_cache_dir_for_options,
@@ -35,6 +47,7 @@ use transcription::{
 };
 use tui::{ResumeTarget, TuiOptions};
 use update::{update, UpdateOptions};
+use update_repair::{classify_history, HistoryClass};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -63,6 +76,7 @@ fn main() {
         Some("audio-tap-probe") => run_audio_tap_probe(),
         Some("transcribe") => run_transcribe(args.collect(), &tui_defaults),
         Some("analyze") => run_analyze(args.collect(), &tui_defaults),
+        Some("chat") => run_chat(args.collect(), &tui_defaults),
         Some("agents") => run_agents(args.collect()),
         Some("update") => run_update(args.collect()),
         Some("resume") => run_resume(args.collect(), tui_defaults),
@@ -106,6 +120,7 @@ USAGE:
     recall audio-tap-probe                Probe CoreAudio process-tap availability
     recall transcribe latest              Transcribe the newest session locally
     recall analyze latest --agent grok    Generate summary/actions with an agent
+    recall chat latest --agent claude     Open interactive post-call chat for a session
     recall agents list                    List supported headless agent profiles
     recall update                         Safely update and reinstall Recall
     recall doctor                         Check local development prerequisites
@@ -141,6 +156,12 @@ ANALYZE OPTIONS:
     --generation <n>                      Publish only if this take is still current
     --dry-run                             Write analysis prompt without running agent
 
+CHAT OPTIONS:
+    recall chat latest [options]
+    recall chat <session-id|path> [options]
+    --agent <grok|cline|codex|claude|opencode|pi>  Interactive agent (same ids as analyze)
+    --storage <path>                      Storage directory for latest lookup
+
 TUI OPTIONS:
     --resume [latest|<session-id>|<path>] Reopen a previous session to append another take
     --storage <path>                      Session storage directory
@@ -174,9 +195,10 @@ EXPORT OPTIONS:
     --storage <path>                      Storage directory for latest lookup
 
 UPDATE OPTIONS:
-    recall update [--repo <path>] [--verbose]
+    recall update [--repo <path>] [--verbose] [--yes]
     --repo <path>                         Explicit Recall source checkout
-    --verbose                             Show each step's command, output, and time"#
+    --verbose                             Show each step's command, output, and time
+    --yes                                 Answer yes to aside-and-clone without a prompt"#
     );
 }
 
@@ -186,7 +208,7 @@ fn run_update(args: Vec<String>) {
         Ok(options) => options,
         Err(message) => {
             eprintln!("{message}");
-            eprintln!("Usage: recall update [--repo <path>] [--verbose]");
+            eprintln!("Usage: recall update [--repo <path>] [--verbose] [--yes]");
             std::process::exit(2);
         }
     };
@@ -316,6 +338,155 @@ fn run_analyze(args: Vec<String>, tui_defaults: &TuiOptions) {
             std::process::exit(1);
         }
     }
+}
+
+fn run_chat(args: Vec<String>, tui_defaults: &TuiOptions) {
+    let options = match parse_chat_options(args, tui_defaults) {
+        Ok(options) => options,
+        Err(message) => {
+            eprintln!("{message}");
+            eprintln!();
+            print_help();
+            std::process::exit(2);
+        }
+    };
+
+    let profile = match chat_launch_profile(&options.agent) {
+        Some(profile) => profile,
+        None => {
+            eprintln!(
+                "Unknown agent '{}'. Use {}.",
+                options.agent,
+                known_agents().join(", ")
+            );
+            std::process::exit(2);
+        }
+    };
+
+    if let Some(reason) = live_capture_block_reason(&options.session_path) {
+        eprintln!("{reason}");
+        std::process::exit(2);
+    }
+
+    if !binary_exists(profile.command) {
+        eprintln!(
+            "Missing `{command}` on PATH. Install it, or run recall agents doctor.",
+            command = profile.command
+        );
+        std::process::exit(1);
+    }
+
+    if let Err(error) = write_chat_context(&options.session_path) {
+        eprintln!("Failed to write chat context: {error}");
+        std::process::exit(1);
+    }
+
+    if !stdout_is_live() {
+        eprintln!(
+            "recall chat needs a live terminal (TTY). Run it from an interactive shell, not a pipe."
+        );
+        std::process::exit(2);
+    }
+
+    let argv = chat_argv(&profile, DEFAULT_CHAT_PROMPT);
+    let mut command = Command::new(&argv[0]);
+    if argv.len() > 1 {
+        command.args(&argv[1..]);
+    }
+    command
+        .current_dir(&options.session_path)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+
+    match command.status() {
+        Ok(status) => {
+            if !status.success() {
+                std::process::exit(status.code().unwrap_or(1));
+            }
+        }
+        Err(error) => {
+            eprintln!("Failed to start `{}`: {error}", profile.command);
+            std::process::exit(1);
+        }
+    }
+}
+
+struct ChatOptions {
+    session_path: PathBuf,
+    agent: String,
+}
+
+fn parse_chat_options(args: Vec<String>, tui_defaults: &TuiOptions) -> Result<ChatOptions, String> {
+    let mut target: Option<Option<PathBuf>> = None;
+    let mut storage_dir = tui_defaults.storage_dir.clone();
+    let mut agent = tui_defaults.agent.clone();
+    let mut iter = args.into_iter();
+
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "latest" => {
+                if target.is_some() {
+                    return Err("Only one chat target is allowed.".to_string());
+                }
+                target = Some(None);
+            }
+            "--agent" => {
+                agent = Some(
+                    iter.next()
+                        .ok_or_else(|| "--agent requires a value".to_string())?,
+                );
+            }
+            "--storage" => {
+                storage_dir = Some(PathBuf::from(
+                    iter.next()
+                        .ok_or_else(|| "--storage requires a value".to_string())?,
+                ));
+            }
+            value if value.starts_with("--") => {
+                return Err(format!("Unknown chat option: {value}"));
+            }
+            path => {
+                if target.is_some() {
+                    return Err("Only one chat target is allowed.".to_string());
+                }
+                target = Some(Some(PathBuf::from(path)));
+            }
+        }
+    }
+
+    let config = RecallConfig::load();
+    let agent = agent.or(config.analysis.default_agent).ok_or_else(|| {
+        format!(
+            "Missing --agent. Use --agent {}.",
+            known_agents().join(", ")
+        )
+    })?;
+
+    let session_path =
+        match target.unwrap_or(None) {
+            Some(path) => session_from_arg(storage_dir.as_deref(), &path)
+                .map_err(|error| error.to_string())?,
+            None => {
+                let storage_dir = storage_dir
+                    .unwrap_or(default_storage_dir().map_err(|error| {
+                        format!("Failed to resolve storage directory: {error}")
+                    })?);
+                latest_session(&storage_dir).map_err(|error| error.to_string())?
+            }
+        };
+
+    if !is_session_dir(&session_path) {
+        return Err(format!(
+            "{} is not a Recall session folder.",
+            session_path.display()
+        ));
+    }
+
+    Ok(ChatOptions {
+        session_path,
+        agent,
+    })
 }
 
 fn run_agents(args: Vec<String>) {
@@ -1357,6 +1528,10 @@ fn print_doctor() {
     print_binary_check("cargo", "Cargo package manager");
     print_binary_check("swift", "Swift toolchain");
     println!();
+    for line in format_install_doctor_lines(&gather_install_doctor_input(&config)) {
+        println!("{line}");
+    }
+    println!();
     println!("Capture:");
     print_binary_check("swift", "Swift helper runner");
     println!("  - CoreAudio process tap probe: run `recall audio-tap-probe`");
@@ -1416,6 +1591,190 @@ fn print_doctor() {
     println!("Agents:");
     for agent in known_agents() {
         print_binary_check(agent, agent);
+    }
+}
+
+fn gather_install_doctor_input(config: &RecallConfig) -> InstallDoctorInput {
+    let embedded = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let configured = config.source_dir.clone();
+    let (source_dir, checkout) = match &configured {
+        None => (
+            SourceDirStatus::Missing,
+            doctor_fallback_checkout(&embedded),
+        ),
+        Some(path) => match doctor_validate_checkout(path) {
+            Ok(()) => (
+                SourceDirStatus::Valid { path: path.clone() },
+                Some(path.clone()),
+            ),
+            Err(reason) => {
+                let replacement = doctor_fallback_checkout(&embedded);
+                (
+                    SourceDirStatus::Invalid {
+                        path: path.clone(),
+                        reason,
+                        replacement: replacement.clone(),
+                    },
+                    replacement,
+                )
+            }
+        },
+    };
+
+    let history = match &checkout {
+        Some(path) => doctor_history_status(path),
+        None => HistoryStatus::Unknown,
+    };
+    let helper_paths = checkout
+        .as_ref()
+        .map(|path| existing_helpers(path))
+        .unwrap_or_default();
+    let checkout_head = checkout.as_ref().and_then(|path| {
+        Command::new("git")
+            .args(["-C", &path.display().to_string(), "rev-parse", "HEAD"])
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+    });
+
+    let path_env = env::var("PATH").ok();
+    InstallDoctorInput {
+        source_dir,
+        history,
+        recall_paths: recall_binaries_on_path(path_env.as_deref()),
+        helper_paths,
+        swift_present: binary_exists("swift"),
+        crate_version: VERSION.to_string(),
+        build_commit: env!("RECALL_BUILD_COMMIT").to_string(),
+        checkout_head,
+    }
+}
+
+fn looks_like_checkout_tree(path: &Path) -> bool {
+    path.is_dir()
+        && path.join("Cargo.toml").is_file()
+        && path.join("capture-helper/Package.swift").is_file()
+}
+
+fn doctor_git_stdout(checkout: &Path, args: &[&str]) -> Option<String> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(checkout)
+        .args(args)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+fn doctor_validate_checkout(path: &Path) -> Result<(), String> {
+    if !looks_like_checkout_tree(path) {
+        return Err("not a Recall checkout".into());
+    }
+    let root = doctor_git_stdout(path, &["rev-parse", "--show-toplevel"])
+        .ok_or_else(|| "not a git checkout".to_string())?;
+    let root_path = PathBuf::from(&root);
+    let same = match (path.canonicalize(), root_path.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => path == root_path,
+    };
+    if !same {
+        return Err("path is not the root of the Git checkout".into());
+    }
+    let remote =
+        doctor_git_stdout(path, &["config", "--get", "remote.origin.url"]).unwrap_or_default();
+    if update::normalized_remote(&remote).is_none() {
+        return Err(format!(
+            "origin is not the official Recall repository: {remote}"
+        ));
+    }
+    Ok(())
+}
+
+fn doctor_fallback_checkout(embedded: &Path) -> Option<PathBuf> {
+    if doctor_validate_checkout(embedded).is_ok() {
+        return Some(embedded.to_path_buf());
+    }
+    if let Ok(cwd) = env::current_dir() {
+        for ancestor in cwd.ancestors() {
+            if doctor_validate_checkout(ancestor).is_ok() {
+                return Some(ancestor.to_path_buf());
+            }
+        }
+    }
+    if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
+        let preferred = home.join("Projects/recall");
+        if doctor_validate_checkout(&preferred).is_ok() {
+            return Some(preferred);
+        }
+    }
+    None
+}
+
+fn doctor_history_status(checkout: &Path) -> HistoryStatus {
+    let dirty_raw = doctor_git_stdout(
+        checkout,
+        &["status", "--porcelain", "--untracked-files=normal"],
+    )
+    .unwrap_or_default();
+    if !dirty_raw.is_empty() {
+        let paths = dirty_raw
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_string)
+            .collect();
+        return HistoryStatus::Dirty { paths };
+    }
+    let branch = doctor_git_stdout(checkout, &["branch", "--show-current"]).unwrap_or_default();
+    if branch != "main" {
+        return HistoryStatus::WrongBranch { branch };
+    }
+    let upstream = doctor_git_stdout(
+        checkout,
+        &[
+            "rev-parse",
+            "--abbrev-ref",
+            "--symbolic-full-name",
+            "@{upstream}",
+        ],
+    )
+    .unwrap_or_else(|| "none".into());
+    if upstream != "origin/main" {
+        return HistoryStatus::WrongUpstream { upstream };
+    }
+    match classify_history(checkout) {
+        Ok(HistoryClass::Current) => HistoryStatus::Ok,
+        Ok(HistoryClass::FastForward) => HistoryStatus::Behind,
+        Ok(HistoryClass::Unrelated { .. }) => HistoryStatus::Unrelated,
+        Ok(HistoryClass::Diverged { .. }) => HistoryStatus::Diverged,
+        Ok(HistoryClass::LocalOnly { .. }) => {
+            let subjects = doctor_git_stdout(
+                checkout,
+                &[
+                    "log",
+                    "--reverse",
+                    "--no-show-signature",
+                    "--format=%s",
+                    "HEAD",
+                    "--not",
+                    "refs/remotes/origin/main",
+                ],
+            )
+            .map(|log| {
+                log.lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+            HistoryStatus::LocalOnly { subjects }
+        }
+        Err(_) => HistoryStatus::Unknown,
     }
 }
 

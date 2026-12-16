@@ -1,0 +1,44 @@
+Recall doctor
+
+Core tools:
+  ok   Rust compiler: $HOME/.cargo/bin/rustc
+  ok   Cargo package manager: $HOME/.cargo/bin/cargo
+  ok   Swift toolchain: /usr/bin/swift
+
+Install:
+  warn source_dir: missing; next update will write the chosen checkout
+  warn checkout history: dirty tree; update will refuse until clean
+        ?? .cursor/
+  ok   recall on PATH: $HOME/.cargo/bin/recall
+  ok   capture helper: $HOME/Scripts/recall-verify-skill/capture-helper/.build/debug/recall-capture
+  ok   recall 0.7.11
+        build commit: 5981d975d3dd3f9e8f0598ce0d0ba34820244146
+        checkout HEAD: 5981d975d3dd3f9e8f0598ce0d0ba34820244146
+
+Capture:
+  ok   Swift helper runner: /usr/bin/swift
+  - CoreAudio process tap probe: run `recall audio-tap-probe`
+
+Transcription:
+  ok   audio conversion/chunking: /opt/homebrew/bin/ffmpeg
+  ok   whisper.cpp CLI: /opt/homebrew/bin/whisper-cli
+  miss Whisper model: models/ggml-base.en.bin not found
+  ok   Apple SpeechAnalyzer (selected engine): locale en-US via $HOME/Scripts/recall-verify-skill/capture-helper/.build/debug/recall-capture
+        installed locales: en-GB, en-SG, en-NZ, en-IE, en-ZA, en-US, en-AU, en-CA, en-IN
+        macOS install request pending: no
+  ok   parakeet-mlx (available fallback): $HOME/.local/bin/parakeet-mlx
+  warn Parakeet model cache: `mlx-community/parakeet-tdt-0.6b-v3` not cached yet. First Parakeet run may download it.
+  note Default engine on Apple Silicon macOS 26+ is Apple SpeechAnalyzer (on-device). Parakeet remains available with --engine parakeet. Whisper remains available with --engine whisper.
+
+Storage:
+  - sessions: $HOME/Scripts/recall-verify-skill/sessions
+  - config: /var/folders/50/cmvlyf1x0jxfqm3s7khyhbt40000gn/T//recall-verify.dDbAsW/config/recall/config.toml
+  - session places: 0 on the list (`recall places`)
+
+Agents:
+  ok   grok: $HOME/.grok/bin/grok
+  ok   cline: $HOME/.nvm/versions/node/v22.23.4/bin/cline
+  ok   codex: $HOME/.local/bin/codex
+  ok   claude: $HOME/.nvm/versions/node/v22.23.4/bin/claude
+  ok   opencode: $HOME/.opencode/bin/opencode
+  ok   pi: $HOME/.nvm/versions/node/v22.23.4/bin/pi
