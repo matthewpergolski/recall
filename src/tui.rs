@@ -308,6 +308,8 @@ struct App {
     call_restarts: u32,
     call_level_percent: u16,
     call_level_db: Option<f32>,
+    /// Display-only. Meters hold a fixed word and the status sentence hides dB.
+    quiet_mode: bool,
     system_capture_failed: bool,
     system_capture_warning: Option<String>,
     transcription_jobs: Vec<TranscriptionJob>,
@@ -1552,6 +1554,7 @@ impl App {
             call_restarts: 0,
             call_level_percent: 0,
             call_level_db: None,
+            quiet_mode: false,
             system_capture_failed: false,
             system_capture_warning: None,
             transcription_jobs: Vec::new(),
@@ -1744,6 +1747,9 @@ impl App {
             KeyCode::Char('C') => self.request_chat(),
             KeyCode::Char('o') => self.open_session_folder(),
             KeyCode::Char('O') => self.open_session_document(),
+            // Unlisted, like the other dashboard keys that stay off the footer.
+            // `z` is not a live-transcript scroll key, so this also runs there.
+            KeyCode::Char('z') => self.quiet_mode = !self.quiet_mode,
             _ => {}
         }
 
@@ -3927,6 +3933,11 @@ impl App {
     }
 
     fn level_line(&self, name: &str, readout: LevelReadout, term_width: u16) -> String {
+        let readout = if self.quiet_mode {
+            steady_quiet_readout(readout)
+        } else {
+            readout
+        };
         let columns = level_bar_columns(term_width, readout.note);
         let value = pad_columns(&readout.value, 8);
         format!(
@@ -3979,7 +3990,7 @@ impl App {
         if let Some(alarm) = self.alarm_toast() {
             return alarm.to_string();
         }
-        match self.state {
+        let sentence = match self.state {
             CaptureState::Ready => {
                 let consent = if self.consent_noted {
                     "noted"
@@ -4001,6 +4012,11 @@ impl App {
                     self.ended_transcript_phrase()
                 )
             }
+        };
+        if self.quiet_mode {
+            format!("{sentence} · quiet")
+        } else {
+            sentence
         }
     }
 
@@ -4026,7 +4042,11 @@ impl App {
         if self.mic_recorder.is_some() {
             return match self.mic_level_db {
                 Some(level_db) if level_is_audible(level_db) => {
-                    format!("mic live {}", format_level_db(level_db))
+                    if self.quiet_mode {
+                        "mic live".to_string()
+                    } else {
+                        format!("mic live {}", format_level_db(level_db))
+                    }
                 }
                 _ => "mic silent".to_string(),
             };
@@ -4041,7 +4061,11 @@ impl App {
         if self.system_recorder.is_some() {
             return match self.call_level_db {
                 Some(level_db) if level_is_audible(level_db) => {
-                    format!("call live {}", format_level_db(level_db))
+                    if self.quiet_mode {
+                        "call live".to_string()
+                    } else {
+                        format!("call live {}", format_level_db(level_db))
+                    }
                 }
                 _ => "call silent".to_string(),
             };
@@ -5048,6 +5072,26 @@ impl LevelReadout {
     }
 }
 
+/// Quiet mode keeps the existing word (`live`, `silent`, or `muted`) and
+/// drops the moving dB value and bar fill. Ready and Ended readouts are
+/// already static, so they pass through.
+fn steady_quiet_readout(readout: LevelReadout) -> LevelReadout {
+    let word = if readout.note == "live" {
+        "live"
+    } else if readout.value == "silent" {
+        "silent"
+    } else if readout.value == "muted" {
+        "muted"
+    } else {
+        return readout;
+    };
+    LevelReadout {
+        value: word.to_string(),
+        percent: 0,
+        note: readout.note,
+    }
+}
+
 fn level_is_audible(level_db: f32) -> bool {
     level_db.is_finite() && level_db > -60.0
 }
@@ -5163,6 +5207,7 @@ mod tests {
             call_restarts: 0,
             call_level_percent: 0,
             call_level_db: None,
+            quiet_mode: false,
             system_capture_failed: false,
             system_capture_warning: None,
             transcription_jobs: Vec::new(),
@@ -7777,5 +7822,356 @@ mod tests {
             writing.contains("mic-001.m4a"),
             "the mic file that is actually open should still be named: {writing}"
         );
+    }
+
+    fn dashboard_press(app: &mut App, code: KeyCode) -> bool {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE))
+            .expect("key")
+    }
+
+    #[test]
+    fn quiet_mode_starts_off_and_z_toggles_without_colliding() {
+        let mut app = pinned_app();
+        assert!(!app.quiet_mode);
+        app.state = CaptureState::Recording;
+        app.live_transcript_enabled = true;
+        app.live_transcript_visible = true;
+        app.live_scroll = 0;
+        app.consent_noted = true;
+        app.append_next = true;
+        app.keep_audio = true;
+        app.auto_analyze = false;
+        app.mic_muted = false;
+        app.agent = Some("claude".to_string());
+
+        assert!(!dashboard_press(&mut app, KeyCode::Up));
+        assert_eq!(app.live_scroll, 1);
+        assert!(!app.quiet_mode, "scroll keys must not toggle quiet mode");
+
+        let before_flags = (
+            app.consent_noted,
+            app.append_next,
+            app.keep_audio,
+            app.auto_analyze,
+            app.mic_muted,
+            app.live_transcript_visible,
+            app.note_draft.is_some(),
+        );
+        let before_rest = (
+            app.markers.len(),
+            app.agent.clone(),
+            app.pending_chat.clone(),
+            app.toast.clone(),
+            app.live_scroll,
+        );
+        assert!(!dashboard_press(&mut app, KeyCode::Char('z')));
+        assert!(app.quiet_mode);
+        assert!(matches!(app.state, CaptureState::Recording));
+        assert_eq!(
+            (
+                app.consent_noted,
+                app.append_next,
+                app.keep_audio,
+                app.auto_analyze,
+                app.mic_muted,
+                app.live_transcript_visible,
+                app.note_draft.is_some(),
+            ),
+            before_flags,
+            "z must not run another dashboard or live-transcript command"
+        );
+        assert_eq!(
+            (
+                app.markers.len(),
+                app.agent.clone(),
+                app.pending_chat.clone(),
+                app.toast.clone(),
+                app.live_scroll,
+            ),
+            before_rest,
+            "z must not run another dashboard or live-transcript command"
+        );
+        assert!(!dashboard_press(&mut app, KeyCode::Char('z')));
+        assert!(!app.quiet_mode);
+
+        app.state = CaptureState::Ready;
+        assert!(!dashboard_press(&mut app, KeyCode::Char('z')));
+        assert!(app.quiet_mode, "z toggles on the ready dashboard");
+        app.state = CaptureState::Ended;
+        assert!(!dashboard_press(&mut app, KeyCode::Char('z')));
+        assert!(!app.quiet_mode, "z toggles on the ended dashboard");
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::SHIFT))
+            .unwrap();
+        assert!(
+            !app.quiet_mode,
+            "Shift+z is Z, which is not the quiet-mode key"
+        );
+
+        app.quiet_mode = true;
+        app.state = CaptureState::Ready;
+        app.mic_muted = false;
+        assert_eq!(
+            app.footer_keys(),
+            " Enter  start     c  consent     q  quit"
+        );
+        app.state = CaptureState::Recording;
+        app.mic_muted = false;
+        assert_eq!(
+            app.footer_keys(),
+            " Enter  end     Space  mute     n  note     q  quit"
+        );
+        app.mic_muted = true;
+        assert_eq!(
+            app.footer_keys(),
+            " Space  unmute     Enter  end     q  quit"
+        );
+        app.state = CaptureState::Ended;
+        app.mic_muted = false;
+        assert_eq!(
+            app.footer_keys(),
+            " Enter  continue     s  append/new     q  quit"
+        );
+    }
+
+    #[test]
+    fn z_types_into_an_open_note_and_does_not_toggle_quiet_mode() {
+        let (storage, session_path) = note_session("quiet-note-z");
+        let mut app = test_app(session_path);
+        app.start_manual_note();
+        assert!(!app.quiet_mode);
+        assert!(!dashboard_press(&mut app, KeyCode::Char('z')));
+        assert!(!app.quiet_mode);
+        assert_eq!(app.note_draft.as_ref().unwrap().caption(), "z");
+        assert!(!dashboard_press(&mut app, KeyCode::Char('z')));
+        assert_eq!(app.note_draft.as_ref().unwrap().caption(), "zz");
+        let _ = fs::remove_dir_all(storage);
+    }
+
+    #[test]
+    fn quiet_mode_steadies_meters_drops_db_and_keeps_the_pinned_header() {
+        for (width, height) in PINNED_SIZES {
+            let footer = (height - 2) as usize;
+            let decisions = (height - 5) as usize;
+
+            let mut recording = pinned_app();
+            recording.state = CaptureState::Recording;
+            recording.accumulated = Duration::from_secs(12 * 60 + 4);
+            recording.take_index = 1;
+            recording.mic_level_db = Some(-18.0);
+            recording.mic_level_percent = db_to_percent(-18.0);
+            recording.call_level_db = Some(-24.0);
+            recording.call_level_percent = db_to_percent(-24.0);
+            let _tx = attach_recorders(&mut recording);
+
+            let loud = paint(&mut recording, width, height);
+            assert!(loud[4].contains("-18 dB"), "{}", loud[4]);
+            assert!(loud[4].contains('█'), "{}", loud[4]);
+            assert!(!dashboard_press(&mut recording, KeyCode::Char('z')));
+            assert!(recording.quiet_mode);
+
+            recording.mic_level_db = Some(-6.0);
+            recording.mic_level_percent = db_to_percent(-6.0);
+            recording.call_level_db = Some(-3.0);
+            recording.call_level_percent = db_to_percent(-3.0);
+            let quiet = paint(&mut recording, width, height);
+            assert_padded_line(&quiet[4], &meter_line(width, "Mic", "live", 0, "live"));
+            assert_padded_line(&quiet[5], &meter_line(width, "Call", "live", 0, "live"));
+            assert!(
+                !quiet[4].contains("dB") && !quiet[4].contains('█'),
+                "{}",
+                quiet[4]
+            );
+            assert!(
+                !quiet[5].contains("dB") && !quiet[5].contains('█'),
+                "{}",
+                quiet[5]
+            );
+            assert!(quiet[4].contains('░') && quiet[5].contains('░'));
+            assert_padded_line(&quiet[8], " Recording · mic live · call live · quiet");
+            assert!(!quiet[8].contains("dB"), "{}", quiet[8]);
+            assert_eq!(header_slot(&quiet[1]), expected_slot("REC", "12:04", false));
+            assert_padded_line(
+                &quiet[footer],
+                " Enter  end     Space  mute     n  note     q  quit",
+            );
+            assert_padded_line(
+                &quiet[decisions],
+                " Writing audio/mic-001.m4a and audio/call-001.m4a.",
+            );
+
+            recording.mic_level_db = Some(-30.0);
+            recording.mic_level_percent = db_to_percent(-30.0);
+            let held = paint(&mut recording, width, height);
+            assert_eq!(
+                held[4], quiet[4],
+                "a new dB must not move the quiet mic row"
+            );
+            assert_eq!(
+                held[8], quiet[8],
+                "a new dB must not change the quiet status"
+            );
+
+            let mut silent = pinned_app();
+            silent.state = CaptureState::Recording;
+            silent.quiet_mode = true;
+            silent.accumulated = Duration::from_secs(12 * 60 + 4);
+            let (mic, mic_tx) = MicRecorder::harness();
+            let (call, call_tx) = SystemRecorder::harness();
+            silent.mic_recorder = Some(mic);
+            silent.system_recorder = Some(call);
+            mic_tx.send(mic_level(Some(-18.0))).unwrap();
+            silent.process_mic_events();
+            call_tx.send(system_level(Some(-12.0))).unwrap();
+            silent.process_system_events();
+            call_tx.send(system_level(None)).unwrap();
+            silent.process_system_events();
+            mic_tx.send(mic_level(None)).unwrap();
+            silent.process_mic_events();
+            let grid = paint(&mut silent, width, height);
+            assert_padded_line(&grid[4], &meter_line(width, "Mic", "silent", 0, "no level"));
+            assert_padded_line(
+                &grid[5],
+                &meter_line(width, "Call", "silent", 0, "no level"),
+            );
+            assert!(
+                !grid[4].contains("-18") && !grid[5].contains("-12"),
+                "{grid:?}"
+            );
+            assert!(!grid[4].contains('█') && !grid[5].contains('█'));
+            assert_padded_line(
+                &grid[8],
+                " Recording · mic silent · call silent · meter cleared · quiet",
+            );
+
+            let mut warned = pinned_app();
+            warned.state = CaptureState::Recording;
+            warned.quiet_mode = true;
+            warned.mic_capture_warning = Some("no samples".to_string());
+            warned.call_level_db = Some(-24.0);
+            warned.call_level_percent = db_to_percent(-24.0);
+            let _tx = attach_recorders(&mut warned);
+            let grid = paint(&mut warned, width, height);
+            assert_padded_line(
+                &grid[8],
+                " Recording · mic warning: no samples · call live · quiet",
+            );
+            assert!(!grid[8].contains("dB"), "{}", grid[8]);
+
+            let mut call_warned = pinned_app();
+            call_warned.state = CaptureState::Recording;
+            call_warned.quiet_mode = true;
+            call_warned.mic_level_db = Some(-18.0);
+            call_warned.mic_level_percent = db_to_percent(-18.0);
+            call_warned.system_capture_warning = Some("no samples".to_string());
+            let _tx = attach_recorders(&mut call_warned);
+            let grid = paint(&mut call_warned, width, height);
+            assert_padded_line(
+                &grid[8],
+                " Recording · mic live · call warning: no samples · quiet",
+            );
+            assert!(!grid[8].contains("dB"), "{}", grid[8]);
+
+            let mut alarm = pinned_app();
+            alarm.state = CaptureState::Recording;
+            alarm.quiet_mode = true;
+            alarm.toast = "Mic capture stopped".to_string();
+            alarm.mic_level_db = Some(-18.0);
+            alarm.mic_level_percent = db_to_percent(-18.0);
+            alarm.call_level_db = Some(-24.0);
+            alarm.call_level_percent = db_to_percent(-24.0);
+            let _tx = attach_recorders(&mut alarm);
+            let grid = paint(&mut alarm, width, height);
+            assert_padded_line(&grid[8], " Mic capture stopped");
+            assert!(!grid[8].contains("quiet"), "{}", grid[8]);
+            assert!(!grid[8].contains("dB"), "{}", grid[8]);
+
+            let mut muted = pinned_app();
+            muted.state = CaptureState::Recording;
+            muted.quiet_mode = true;
+            muted.mic_muted = true;
+            muted.accumulated = Duration::from_secs(12 * 60 + 4);
+            muted.call_level_db = Some(-24.0);
+            muted.call_level_percent = db_to_percent(-24.0);
+            muted.title = "Weekly design sync and a much longer title that used to cover the badge"
+                .to_string();
+            let _tx = attach_recorders(&mut muted);
+            let grid = paint(&mut muted, width, height);
+            let slot = header_slot(&grid[1]);
+            assert_eq!(slot, "  REC 12:04  MIC MUTED");
+            assert_eq!(slot.chars().count(), 22, "{slot}");
+            assert_eq!(slot, expected_slot("REC", "12:04", true));
+            assert_padded_line(
+                &grid[4],
+                &meter_line(width, "Mic", "muted", 0, "Recall only"),
+            );
+            assert_padded_line(&grid[5], &meter_line(width, "Call", "live", 0, "live"));
+            assert!(
+                !grid[5].contains("dB") && !grid[5].contains('█'),
+                "{}",
+                grid[5]
+            );
+            assert_padded_line(
+                &grid[8],
+                " Recording · MIC MUTED for Recall · call live · not muted in Zoom · quiet",
+            );
+            assert!(!grid[8].contains("dB"), "{}", grid[8]);
+            assert_padded_line(&grid[footer], " Space  unmute     Enter  end     q  quit");
+            assert_padded_line(
+                &grid[decisions],
+                " Mic file is silence. Call file is still recording.",
+            );
+
+            let mut ready = pinned_app();
+            ready.state = CaptureState::Ready;
+            ready.quiet_mode = true;
+            ready.session_path = None;
+            ready.accumulated = Duration::ZERO;
+            let grid = paint(&mut ready, width, height);
+            assert_padded_line(
+                &grid[4],
+                &meter_line(width, "Mic", "idle", 0, "not recording"),
+            );
+            assert_padded_line(
+                &grid[5],
+                &meter_line(width, "Call", "idle", 0, "not recording"),
+            );
+            assert_padded_line(
+                &grid[8],
+                " Ready · mic idle · call idle · consent noted · quiet",
+            );
+            assert_eq!(
+                header_slot(&grid[1]),
+                expected_slot("READY", "00:00", false)
+            );
+            assert_padded_line(&grid[footer], " Enter  start     c  consent     q  quit");
+
+            let mut ended = pinned_app();
+            ended.state = CaptureState::Ended;
+            ended.quiet_mode = true;
+            ended.accumulated = Duration::from_secs(12 * 60 + 34);
+            ended.transcription_status = TranscriptionStatus::queued();
+            let grid = paint(&mut ended, width, height);
+            assert_padded_line(
+                &grid[4],
+                &meter_line(width, "Mic", "saved", 0, "take ended"),
+            );
+            assert_padded_line(
+                &grid[5],
+                &meter_line(width, "Call", "idle", 0, "take ended"),
+            );
+            assert_padded_line(
+                &grid[8],
+                " Take ended 12:34 · finalizing transcript · next take appends · quiet",
+            );
+            assert_eq!(
+                header_slot(&grid[1]),
+                expected_slot("ENDED", "12:34", false)
+            );
+            assert_padded_line(
+                &grid[footer],
+                " Enter  continue     s  append/new     q  quit",
+            );
+        }
     }
 }
