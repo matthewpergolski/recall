@@ -261,6 +261,13 @@ default_agent = "grok"
 auto_analyze = true
 preset = "general"
 
+# Optional. One built-in id: grok, cline, codex, claude, opencode, or pi.
+# [analysis.claude]
+# command = "claude-bedrock"
+# arg = "--model"
+# arg = "us.anthropic.claude-sonnet-4-5"
+# env.AWS_REGION = "$AWS_REGION"
+
 [transcription]
 engine = "apple"          # default on Apple Silicon macOS 26+; "parakeet" or "whisper" to pin
 ffmpeg_bin = "~/Documents/Recall/tools/ffmpeg/bin/ffmpeg"
@@ -273,6 +280,8 @@ chunk_seconds = 600
 [live_transcription]
 enabled = true
 ```
+
+`default_agent` stays a bare built-in name. Extra arguments, a wrapper command, and environment variables for that agent go under `[analysis.<id>]`. Details are in `docs/AGENT_ANALYSIS.md`.
 
 For long recordings, Recall chunks each audio track before transcription. The default chunk size is 10 minutes:
 
