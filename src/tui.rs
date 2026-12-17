@@ -308,7 +308,7 @@ struct App {
     call_restarts: u32,
     call_level_percent: u16,
     call_level_db: Option<f32>,
-    /// Display-only. Meters hold a fixed word and the status sentence hides dB.
+    /// Display-only. Meters hold a fixed word and the status sentence hides the level number.
     quiet_mode: bool,
     system_capture_failed: bool,
     system_capture_warning: Option<String>,
@@ -3821,12 +3821,13 @@ impl App {
         } else {
             3
         };
+        let status_height = self.status_box_height(area.width, area.height);
         let main = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
                 Constraint::Length(3),
                 Constraint::Length(4),
-                Constraint::Length(3),
+                Constraint::Length(status_height),
                 Constraint::Min(4),
                 Constraint::Length(decisions_height),
                 Constraint::Length(footer_height),
@@ -3932,7 +3933,7 @@ impl App {
         );
     }
 
-    fn level_line(&self, name: &str, readout: LevelReadout, term_width: u16) -> String {
+    fn level_line(&self, name: &str, readout: LevelReadout, term_width: u16) -> Line<'static> {
         let readout = if self.quiet_mode {
             steady_quiet_readout(readout)
         } else {
@@ -3940,11 +3941,35 @@ impl App {
         };
         let columns = level_bar_columns(term_width, readout.note);
         let value = pad_columns(&readout.value, 8);
-        format!(
-            " {name:<4}  {value} {}  {}",
-            level_bar(readout.percent, columns),
-            readout.note
-        )
+        let bar = level_bar(readout.percent, columns);
+        let accent = self.meter_accent(name, &readout);
+        let label = Style::default().fg(accent);
+        let bar_style = label.add_modifier(Modifier::BOLD);
+        Line::from(vec![
+            Span::styled(format!(" {name:<4}"), label),
+            Span::raw("  "),
+            Span::styled(value, label),
+            Span::raw(" "),
+            Span::styled(bar, bar_style),
+            Span::raw(format!("  {}", readout.note)),
+        ])
+    }
+
+    /// Mic is cyan and Call is magenta. Mute and capture warnings turn that meter yellow.
+    fn meter_accent(&self, name: &str, readout: &LevelReadout) -> Color {
+        let recording = matches!(self.state, CaptureState::Recording);
+        let warning = readout.value == "muted"
+            || (recording && name == "Mic" && self.mic_capture_warning.is_some())
+            || (recording
+                && name == "Call"
+                && (self.system_capture_warning.is_some() || self.system_capture_failed));
+        if warning {
+            Color::Yellow
+        } else if name == "Call" {
+            Color::Magenta
+        } else {
+            Color::Cyan
+        }
     }
 
     fn mic_readout(&self) -> LevelReadout {
@@ -3979,11 +4004,104 @@ impl App {
     }
 
     fn render_status(&self, frame: &mut Frame, area: Rect) {
-        frame.render_widget(
-            Paragraph::new(format!(" {}", self.status_sentence()))
-                .block(Block::default().title(" Status ").borders(Borders::ALL)),
-            area,
+        let line = self.status_line();
+        let mut paragraph = Paragraph::new(line.clone()).block(
+            Block::default()
+                .title(Span::styled(
+                    " Status ",
+                    Style::default()
+                        .fg(self.status_title_color())
+                        .add_modifier(Modifier::BOLD),
+                ))
+                .borders(Borders::ALL),
         );
+        if area.height > 3 {
+            let inner_width = area.width.saturating_sub(2);
+            let inner_height = area.height.saturating_sub(2);
+            let rows = wrapped_paragraph_rows(line, inner_width);
+            let skip = rows.saturating_sub(inner_height);
+            paragraph = paragraph.wrap(Wrap { trim: false }).scroll((skip, 0));
+        }
+        frame.render_widget(paragraph, area);
+    }
+
+    /// Ended failure toasts grow and wrap. Ready and Recording stay one line
+    /// so the take screen does not reflow while a take is in progress.
+    fn status_box_height(&self, term_width: u16, term_height: u16) -> u16 {
+        const STEADY: u16 = 3;
+        if !matches!(self.state, CaptureState::Ended) || self.alarm_toast().is_none() {
+            return STEADY;
+        }
+        let inner = term_width.saturating_sub(2);
+        if inner == 0 {
+            return STEADY;
+        }
+        let content_rows = wrapped_paragraph_rows(self.status_line(), inner);
+        if content_rows <= 1 {
+            return STEADY;
+        }
+        let footer = if self.note_draft.is_some() { 6 } else { 3 };
+        let decisions = if self.analysis_overview().is_some() {
+            6
+        } else {
+            3
+        };
+        let reserved = 3 + 4 + 4 + decisions + footer;
+        let max_box = term_height.saturating_sub(reserved).max(STEADY);
+        content_rows.saturating_add(2).clamp(STEADY, max_box)
+    }
+
+    fn status_title_color(&self) -> Color {
+        if self.alarm_toast().is_some() {
+            Color::Red
+        } else {
+            self.status_color()
+        }
+    }
+
+    fn status_line(&self) -> Line<'static> {
+        let sentence = self.status_sentence();
+        if self.alarm_toast().is_some() {
+            return Line::from(Span::styled(
+                format!(" {}", flatten_status(&sentence)),
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            ));
+        }
+        let mut spans = vec![Span::raw(" ")];
+        for (index, part) in sentence.split(" · ").enumerate() {
+            if index > 0 {
+                spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
+            }
+            spans.push(Span::styled(
+                part.to_string(),
+                self.status_part_style(index, part),
+            ));
+        }
+        Line::from(spans)
+    }
+
+    fn status_part_style(&self, index: usize, part: &str) -> Style {
+        if index == 0 {
+            return Style::default()
+                .fg(self.status_color())
+                .add_modifier(Modifier::BOLD);
+        }
+        let lower = part.to_ascii_lowercase();
+        if lower.contains("warning") || lower.contains("mic muted") || lower.contains("unavailable")
+        {
+            return Style::default().fg(Color::Yellow);
+        }
+        if lower.contains("mic") {
+            return Style::default().fg(Color::Cyan);
+        }
+        if lower.contains("call") {
+            return Style::default().fg(Color::Magenta);
+        }
+        if part == "quiet" {
+            Style::default().fg(Color::DarkGray)
+        } else {
+            Style::default()
+        }
     }
 
     fn status_sentence(&self) -> String {
@@ -4045,7 +4163,10 @@ impl App {
                     if self.quiet_mode {
                         "mic live".to_string()
                     } else {
-                        format!("mic live {}", format_level_db(level_db))
+                        format!(
+                            "mic live {}",
+                            format_level_percent(display_percent(self.mic_level_percent))
+                        )
                     }
                 }
                 _ => "mic silent".to_string(),
@@ -4064,7 +4185,10 @@ impl App {
                     if self.quiet_mode {
                         "call live".to_string()
                     } else {
-                        format!("call live {}", format_level_db(level_db))
+                        format!(
+                            "call live {}",
+                            format_level_percent(display_percent(self.call_level_percent))
+                        )
                     }
                 }
                 _ => "call silent".to_string(),
@@ -4199,6 +4323,10 @@ impl App {
             }
             CaptureState::Ended => " Enter  continue     s  append/new     q  quit".to_string(),
         }
+    }
+
+    fn footer_line(&self) -> Line<'static> {
+        footer_key_line(&self.footer_keys())
     }
 
     fn transcription_color(&self) -> Color {
@@ -4744,7 +4872,7 @@ impl App {
         }
 
         frame.render_widget(
-            Paragraph::new(self.footer_keys()).block(Block::default().borders(Borders::ALL)),
+            Paragraph::new(self.footer_line()).block(Block::default().borders(Borders::ALL)),
             area,
         );
     }
@@ -5058,11 +5186,14 @@ impl LevelReadout {
 
     fn from_db(level_db: Option<f32>, stored_percent: u16) -> Self {
         match level_db {
-            Some(level_db) if level_is_audible(level_db) => Self {
-                value: format_level_db(level_db),
-                percent: stored_percent.min(100),
-                note: "live",
-            },
+            Some(level_db) if level_is_audible(level_db) => {
+                let percent = display_percent(stored_percent);
+                Self {
+                    value: format_level_percent(percent),
+                    percent,
+                    note: "live",
+                }
+            }
             _ => Self {
                 value: "silent".to_string(),
                 percent: 0,
@@ -5073,7 +5204,7 @@ impl LevelReadout {
 }
 
 /// Quiet mode keeps the existing word (`live`, `silent`, or `muted`) and
-/// drops the moving dB value and bar fill. Ready and Ended readouts are
+/// drops the moving percent and bar fill. Ready and Ended readouts are
 /// already static, so they pass through.
 fn steady_quiet_readout(readout: LevelReadout) -> LevelReadout {
     let word = if readout.note == "live" {
@@ -5096,13 +5227,30 @@ fn level_is_audible(level_db: f32) -> bool {
     level_db.is_finite() && level_db > -60.0
 }
 
-fn format_level_db(level_db: f32) -> String {
-    let rounded = level_db.round();
-    if (level_db - rounded).abs() < 0.05 && rounded.abs() < 10_000.0 {
-        format!("{} dB", rounded as i32)
-    } else {
-        format!("{level_db:.1} dB")
+/// Percent of the meter scale. 0% is the silence floor (-60 dBFS) and 100% is
+/// clipping (0 dBFS). A negative dB number reads as a broken volume.
+fn format_level_percent(percent: u16) -> String {
+    let percent = percent.min(100);
+    format!("{percent}%")
+}
+
+/// A live reading stays at least 1%. Rounding can land on 0 while the level
+/// is still just above the silence floor.
+fn display_percent(stored: u16) -> u16 {
+    stored.clamp(1, 100)
+}
+
+/// Join wrapped agent errors into one status line. A raw newline has no
+/// width, so leaving it in would glue `Not signed in.` to `Run:`.
+fn flatten_status(text: &str) -> String {
+    let mut parts = Vec::new();
+    for part in text.split(['\n', '\r']) {
+        let part = part.trim();
+        if !part.is_empty() {
+            parts.push(part);
+        }
     }
+    parts.join(" ")
 }
 
 fn pad_columns(text: &str, columns: usize) -> String {
@@ -5136,9 +5284,115 @@ fn level_bar_columns(term_width: u16, note: &str) -> usize {
     preferred.min(inner.saturating_sub(fixed))
 }
 
+/// How many rows `line` needs when wrapped to `width`. Matches the Status
+/// paragraph (`Wrap { trim: false }`) so a failure toast is not cut off.
+fn wrapped_paragraph_rows(line: Line<'static>, width: u16) -> u16 {
+    let width = width.max(1);
+    // One wrapped row holds at least one column, so the unwrapped width is
+    // enough rows. Cap the probe so a huge toast cannot allocate without bound.
+    let height = u16::try_from(line.width().clamp(1, 400)).unwrap_or(400);
+    let backend = ratatui::backend::TestBackend::new(width, height);
+    let mut terminal = ratatui::Terminal::new(backend).expect("status wrap");
+    terminal
+        .draw(|frame| {
+            frame.render_widget(
+                Paragraph::new(line).wrap(Wrap { trim: false }),
+                frame.area(),
+            );
+        })
+        .expect("status wrap");
+    let buffer = terminal.backend().buffer();
+    let mut rows = 0u16;
+    for y in 0..height {
+        let used = (0..width).any(|x| buffer[(x, y)].symbol() != " ");
+        if used {
+            rows = y + 1;
+        }
+    }
+    rows.max(1)
+}
+
+fn footer_key_line(text: &str) -> Line<'static> {
+    const KEYS: &[&str] = &["Enter", "Space", "c", "n", "q", "s"];
+    let mut spans = Vec::new();
+    let mut cursor = 0;
+    while cursor < text.len() {
+        let Some((key, at)) = next_footer_key(text, cursor, KEYS) else {
+            spans.push(Span::raw(text[cursor..].to_string()));
+            break;
+        };
+        let chip_start = if at > 0 && text.as_bytes()[at - 1] == b' ' {
+            at - 1
+        } else {
+            at
+        };
+        if chip_start > cursor {
+            spans.push(Span::raw(text[cursor..chip_start].to_string()));
+        }
+        let after = at + key.len();
+        let chip_end = if text.as_bytes().get(after) == Some(&b' ') {
+            after + 1
+        } else {
+            after
+        };
+        spans.push(Span::styled(
+            text[chip_start..chip_end].to_string(),
+            keycap_style(key),
+        ));
+        cursor = chip_end;
+    }
+    Line::from(spans)
+}
+
+fn next_footer_key<'a>(text: &str, from: usize, keys: &'a [&str]) -> Option<(&'a str, usize)> {
+    let mut best: Option<(&str, usize)> = None;
+    for key in keys {
+        let mut search = from;
+        while let Some(rel) = text[search..].find(key) {
+            let at = search + rel;
+            if footer_key_bounded(text, at, key) {
+                if best.is_none_or(|(_, prev)| at < prev) {
+                    best = Some((*key, at));
+                }
+                break;
+            }
+            let next = at + key.len();
+            if next <= search || next > text.len() {
+                break;
+            }
+            search = next;
+        }
+    }
+    best
+}
+
+fn footer_key_bounded(text: &str, at: usize, key: &str) -> bool {
+    let end = at + key.len();
+    if end > text.len() || !text.is_char_boundary(at) || !text.is_char_boundary(end) {
+        return false;
+    }
+    let before_ok = at == 0 || text.as_bytes()[at - 1] == b' ';
+    let after_ok = end == text.len() || text.as_bytes().get(end) == Some(&b' ');
+    before_ok && after_ok && text[at..end] == *key
+}
+
+fn keycap_style(key: &str) -> Style {
+    let bg = match key {
+        "Enter" => Color::Green,
+        "Space" => Color::Yellow,
+        "n" => Color::Blue,
+        "q" => Color::Gray,
+        _ => Color::Cyan,
+    };
+    Style::default().fg(Color::Black).bg(bg)
+}
+
 fn db_to_percent(level_db: f32) -> u16 {
+    if !level_db.is_finite() {
+        return 0;
+    }
     let normalized = ((level_db + 60.0) / 60.0).clamp(0.0, 1.0);
-    (normalized * 100.0) as u16
+    (normalized * 100.0).round().clamp(0.0, 100.0) as u16
 }
 
 fn paste_looks_binary(text: &str) -> bool {
@@ -7387,6 +7641,7 @@ mod tests {
     use crate::mic_recorder::MicEvent;
     use crate::system_recorder::SystemEvent;
     use ratatui::backend::TestBackend;
+    use ratatui::buffer::{Buffer, Cell};
     use ratatui::Terminal;
 
     const PINNED_SIZES: [(u16, u16); 2] = [(80, 24), (120, 40)];
@@ -7422,10 +7677,7 @@ mod tests {
     }
 
     fn paint(app: &mut App, width: u16, height: u16) -> Vec<String> {
-        let backend = TestBackend::new(width, height);
-        let mut terminal = Terminal::new(backend).expect("test terminal");
-        terminal.draw(|frame| app.render(frame)).expect("draw");
-        let buffer = terminal.backend().buffer();
+        let buffer = paint_buffer(app, width, height);
         (0..height)
             .map(|y| {
                 (0..width)
@@ -7433,6 +7685,61 @@ mod tests {
                     .collect()
             })
             .collect()
+    }
+
+    fn paint_buffer(app: &mut App, width: u16, height: u16) -> Buffer {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal.draw(|frame| app.render(frame)).expect("draw");
+        terminal.backend().buffer().clone()
+    }
+
+    fn column_of(buffer: &Buffer, y: u16, token: &str) -> u16 {
+        let width = buffer.area.width;
+        let row: String = (0..width)
+            .map(|x| buffer[(x, y)].symbol().to_string())
+            .collect();
+        let byte = row
+            .find(token)
+            .unwrap_or_else(|| panic!("missing {token} in {row}"));
+        row[..byte].chars().count() as u16
+    }
+
+    fn cell_of<'a>(buffer: &'a Buffer, y: u16, token: &str) -> &'a Cell {
+        let x = column_of(buffer, y, token);
+        &buffer[(x, y)]
+    }
+
+    fn assert_bar_color(buffer: &Buffer, y: u16, color: Color) {
+        let width = buffer.area.width;
+        let mut saw = false;
+        for x in 0..width {
+            let cell = &buffer[(x, y)];
+            if cell.symbol() == "█" || cell.symbol() == "░" {
+                assert_eq!(cell.fg, color, "bar x={x} symbol={}", cell.symbol());
+                assert!(
+                    cell.modifier.contains(Modifier::BOLD),
+                    "bar x={x} should be bold"
+                );
+                saw = true;
+            }
+        }
+        assert!(saw, "row {y} has no meter bar");
+    }
+
+    fn status_content(grid: &[String]) -> Vec<String> {
+        let start = grid
+            .iter()
+            .position(|row| row.contains(" Status "))
+            .expect("status box");
+        let mut rows = Vec::new();
+        for row in grid.iter().skip(start + 1) {
+            if row.contains('─') {
+                break;
+            }
+            rows.push(row.clone());
+        }
+        rows
     }
 
     fn inner_text(row: &str) -> String {
@@ -7565,7 +7872,7 @@ mod tests {
     }
 
     #[test]
-    fn pinned_levels_show_db_bar_and_word() {
+    fn pinned_levels_show_percent_bar_and_word() {
         for (width, height) in PINNED_SIZES {
             let mut idle = pinned_app();
             idle.state = CaptureState::Ready;
@@ -7588,16 +7895,16 @@ mod tests {
             recording.call_level_percent = db_to_percent(-24.0);
             let _tx = attach_recorders(&mut recording);
             let grid = paint(&mut recording, width, height);
-            assert_padded_line(&grid[4], &meter_line(width, "Mic", "-18 dB", 70, "live"));
-            assert_padded_line(&grid[5], &meter_line(width, "Call", "-24 dB", 60, "live"));
+            assert_padded_line(&grid[4], &meter_line(width, "Mic", "70%", 70, "live"));
+            assert_padded_line(&grid[5], &meter_line(width, "Call", "60%", 60, "live"));
             assert!(
-                !grid[4].contains('%'),
-                "mic meter must show dB, not a percent: {}",
+                !grid[4].contains("dB") && !grid[4].contains('-'),
+                "mic meter must show a percent, not a negative dB: {}",
                 grid[4]
             );
             assert!(
-                !grid[5].contains('%'),
-                "call meter must show dB, not a percent: {}",
+                !grid[5].contains("dB") && !grid[5].contains('-'),
+                "call meter must show a percent, not a negative dB: {}",
                 grid[5]
             );
 
@@ -7613,7 +7920,7 @@ mod tests {
                 &grid[4],
                 &meter_line(width, "Mic", "muted", 0, "Recall only"),
             );
-            assert_padded_line(&grid[5], &meter_line(width, "Call", "-24 dB", 60, "live"));
+            assert_padded_line(&grid[5], &meter_line(width, "Call", "60%", 60, "live"));
 
             let mut ended = pinned_app();
             ended.state = CaptureState::Ended;
@@ -7648,9 +7955,13 @@ mod tests {
 
             let after_level = paint(&mut app, width, height);
             let call_row = &after_level[5];
-            if !call_row.contains("-12 dB") || call_row.contains('%') || !call_row.contains('█') {
+            if !call_row.contains("80%")
+                || call_row.contains("dB")
+                || call_row.contains("-12")
+                || !call_row.contains('█')
+            {
                 problems.push(format!(
-                    "{width}x{height} after -12 dB still lacks a dB bar: {call_row} db={:?}",
+                    "{width}x{height} after -12 dB still lacks a percent bar: {call_row} db={:?}",
                     app.call_level_db
                 ));
             }
@@ -7715,7 +8026,7 @@ mod tests {
             let _tx = attach_recorders(&mut recording);
             let grid = paint(&mut recording, width, height);
             dump_frame(&format!("{width}x{height}-recording.txt"), &grid);
-            assert_padded_line(&grid[8], " Recording · mic live -18 dB · call live -24 dB");
+            assert_padded_line(&grid[8], " Recording · mic live 70% · call live 60%");
             assert_padded_line(
                 &grid[decisions],
                 " Writing audio/mic-001.m4a and audio/call-001.m4a.",
@@ -7738,7 +8049,7 @@ mod tests {
             dump_frame(&format!("{width}x{height}-muted.txt"), &grid);
             assert_padded_line(
                 &grid[8],
-                " Recording · MIC MUTED for Recall · call live -24 dB · not muted in Zoom",
+                " Recording · MIC MUTED for Recall · call live 60% · not muted in Zoom",
             );
             assert_padded_line(
                 &grid[decisions],
@@ -7757,7 +8068,7 @@ mod tests {
             dump_frame(&format!("{width}x{height}-call-silent.txt"), &grid);
             assert_padded_line(
                 &grid[8],
-                " Recording · mic live -18 dB · call silent · meter cleared",
+                " Recording · mic live 70% · call silent · meter cleared",
             );
             assert!(!grid[8].contains("Call active"), "{}", grid[8]);
             assert_padded_line(&grid[decisions], " Call is silent. Mic is still recording.");
@@ -7965,7 +8276,12 @@ mod tests {
             let _tx = attach_recorders(&mut recording);
 
             let loud = paint(&mut recording, width, height);
-            assert!(loud[4].contains("-18 dB"), "{}", loud[4]);
+            assert!(loud[4].contains("70%"), "{}", loud[4]);
+            assert!(
+                !loud[4].contains("dB") && !loud[4].contains('-'),
+                "{}",
+                loud[4]
+            );
             assert!(loud[4].contains('█'), "{}", loud[4]);
             assert!(!dashboard_press(&mut recording, KeyCode::Char('z')));
             assert!(recording.quiet_mode);
@@ -8171,6 +8487,354 @@ mod tests {
             assert_padded_line(
                 &grid[footer],
                 " Enter  continue     s  append/new     q  quit",
+            );
+        }
+    }
+
+    fn bar_column(line: &str) -> Option<usize> {
+        let byte = line.find('█').or_else(|| line.find('░'))?;
+        Some(line[..byte].chars().count())
+    }
+
+    #[test]
+    fn colored_meter_bars_and_footer_keycaps_keep_pinned_columns() {
+        for (width, height) in PINNED_SIZES {
+            let legacy = meter_line(width, "Mic", "-18 dB", 70, "live");
+            let shown = meter_line(width, "Mic", "70%", 70, "live");
+
+            let mut recording = pinned_app();
+            recording.state = CaptureState::Recording;
+            recording.accumulated = Duration::from_secs(12 * 60 + 4);
+            recording.mic_level_db = Some(-18.0);
+            recording.mic_level_percent = db_to_percent(-18.0);
+            recording.call_level_db = Some(-24.0);
+            recording.call_level_percent = db_to_percent(-24.0);
+            let _tx = attach_recorders(&mut recording);
+            let grid = paint(&mut recording, width, height);
+            let buffer = paint_buffer(&mut recording, width, height);
+            assert_bar_color(&buffer, 4, Color::Cyan);
+            assert_bar_color(&buffer, 5, Color::Magenta);
+            assert_eq!(
+                bar_column(&grid[4]),
+                bar_column(&legacy).map(|column| column + 1),
+                "painted mic bar moved off the dB-era column\n{}",
+                grid[4]
+            );
+            assert_padded_line(&grid[4], &shown);
+            assert_padded_line(&grid[5], &meter_line(width, "Call", "60%", 60, "live"));
+            assert_eq!(header_slot(&grid[1]), expected_slot("REC", "12:04", false));
+            assert_eq!(header_slot(&grid[1]).chars().count(), 22);
+            assert_eq!(cell_of(&buffer, 4, "Mic").fg, Color::Cyan);
+            assert_eq!(cell_of(&buffer, 5, "Call").fg, Color::Magenta);
+            assert_eq!(cell_of(&buffer, 7, "Status").fg, Color::Red);
+            assert_eq!(cell_of(&buffer, 8, "Recording").fg, Color::Red);
+            assert!(cell_of(&buffer, 8, "Recording")
+                .modifier
+                .contains(Modifier::BOLD));
+            assert_eq!(cell_of(&buffer, 8, "mic").fg, Color::Cyan);
+            assert_eq!(cell_of(&buffer, 8, "call").fg, Color::Magenta);
+            assert_eq!(cell_of(&buffer, 8, "·").fg, Color::DarkGray);
+            let footer = height - 2;
+            assert_padded_line(
+                &grid[footer as usize],
+                " Enter  end     Space  mute     n  note     q  quit",
+            );
+            assert_eq!(cell_of(&buffer, footer, "Enter").fg, Color::Black);
+            assert_eq!(cell_of(&buffer, footer, "Enter").bg, Color::Green);
+            assert_eq!(cell_of(&buffer, footer, "Space").bg, Color::Yellow);
+            let note_key = column_of(&buffer, footer, " n ") + 1;
+            assert_eq!(buffer[(note_key, footer)].bg, Color::Blue);
+            assert_eq!(cell_of(&buffer, footer, "q").bg, Color::Gray);
+
+            let mut muted = pinned_app();
+            muted.state = CaptureState::Recording;
+            muted.mic_muted = true;
+            muted.accumulated = Duration::from_secs(12 * 60 + 4);
+            muted.call_level_db = Some(-24.0);
+            muted.call_level_percent = db_to_percent(-24.0);
+            let _tx = attach_recorders(&mut muted);
+            let grid = paint(&mut muted, width, height);
+            let buffer = paint_buffer(&mut muted, width, height);
+            assert_padded_line(
+                &grid[4],
+                &meter_line(width, "Mic", "muted", 0, "Recall only"),
+            );
+            assert_eq!(header_slot(&grid[1]).chars().count(), 22);
+            assert_bar_color(&buffer, 4, Color::Yellow);
+            assert_bar_color(&buffer, 5, Color::Magenta);
+            assert_eq!(cell_of(&buffer, 8, "MIC").fg, Color::Yellow);
+            assert_padded_line(
+                &grid[footer as usize],
+                " Space  unmute     Enter  end     q  quit",
+            );
+            assert_eq!(cell_of(&buffer, footer, "Space").bg, Color::Yellow);
+            assert_eq!(cell_of(&buffer, footer, "Enter").bg, Color::Green);
+
+            let mut warned = pinned_app();
+            warned.state = CaptureState::Recording;
+            warned.mic_capture_warning = Some("no samples".to_string());
+            warned.mic_level_db = Some(-18.0);
+            warned.mic_level_percent = db_to_percent(-18.0);
+            warned.call_level_db = Some(-24.0);
+            warned.call_level_percent = db_to_percent(-24.0);
+            let _tx = attach_recorders(&mut warned);
+            let buffer = paint_buffer(&mut warned, width, height);
+            assert_bar_color(&buffer, 4, Color::Yellow);
+            assert_bar_color(&buffer, 5, Color::Magenta);
+            assert_eq!(cell_of(&buffer, 8, "warning").fg, Color::Yellow);
+        }
+
+        let mut ready = pinned_app();
+        ready.state = CaptureState::Ready;
+        ready.session_path = None;
+        let buffer = paint_buffer(&mut ready, 80, 24);
+        assert_eq!(cell_of(&buffer, 22, "Enter").bg, Color::Green);
+        assert_eq!(cell_of(&buffer, 22, "c").bg, Color::Cyan);
+        assert_eq!(cell_of(&buffer, 22, "q").bg, Color::Gray);
+        assert_eq!(cell_of(&buffer, 7, "Status").fg, Color::Cyan);
+
+        let mut ended = pinned_app();
+        ended.state = CaptureState::Ended;
+        let buffer = paint_buffer(&mut ended, 80, 24);
+        assert_eq!(cell_of(&buffer, 22, "Enter").bg, Color::Green);
+        assert_eq!(cell_of(&buffer, 22, "s").bg, Color::Cyan);
+        assert_eq!(cell_of(&buffer, 22, "q").bg, Color::Gray);
+        assert_eq!(cell_of(&buffer, 7, "Status").fg, Color::Green);
+
+        let mut warned_ended = pinned_app();
+        warned_ended.state = CaptureState::Ended;
+        warned_ended.mic_capture_warning = Some("no samples".to_string());
+        warned_ended.system_capture_warning = Some("no samples".to_string());
+        let buffer = paint_buffer(&mut warned_ended, 80, 24);
+        assert_bar_color(&buffer, 4, Color::Cyan);
+        assert_bar_color(&buffer, 5, Color::Magenta);
+    }
+
+    #[test]
+    fn meter_readout_is_percent_and_quiet_mode_stays_static() {
+        for (width, height) in PINNED_SIZES {
+            assert_eq!(db_to_percent(-18.1), 70);
+            assert_eq!(db_to_percent(-18.0), 70);
+            assert_eq!(db_to_percent(0.0), 100);
+            assert_eq!(db_to_percent(f32::NEG_INFINITY), 0);
+            let db = -18.1_f32;
+            let percent = db_to_percent(db);
+            let shown = format!("{percent}%");
+            let legacy = meter_line(width, "Mic", "-18.1 dB", percent, "live");
+
+            let mut recording = pinned_app();
+            recording.state = CaptureState::Recording;
+            recording.accumulated = Duration::from_secs(12 * 60 + 4);
+            recording.take_index = 1;
+            recording.mic_level_db = Some(db);
+            recording.mic_level_percent = percent;
+            recording.call_level_db = Some(-24.0);
+            recording.call_level_percent = db_to_percent(-24.0);
+            let _tx = attach_recorders(&mut recording);
+            let grid = paint(&mut recording, width, height);
+            assert_eq!(
+                bar_column(&grid[4]),
+                bar_column(&legacy).map(|column| column + 1),
+                "painted mic bar moved off the dB-era column\n{}",
+                grid[4]
+            );
+            assert_padded_line(&grid[4], &meter_line(width, "Mic", &shown, percent, "live"));
+            assert!(
+                !grid[4].contains("dB") && !grid[4].contains("-18"),
+                "{}",
+                grid[4]
+            );
+            assert!(
+                !grid[5].contains("dB") && !grid[5].contains('-'),
+                "{}",
+                grid[5]
+            );
+            assert!(grid[8].contains(&shown), "{}", grid[8]);
+            assert!(
+                !grid[8].contains("dB") && !grid[8].contains("-18"),
+                "{}",
+                grid[8]
+            );
+            assert_padded_line(
+                &grid[8],
+                &format!(" Recording · mic live {shown} · call live 60%"),
+            );
+
+            assert!(!dashboard_press(&mut recording, KeyCode::Char('z')));
+            recording.mic_level_db = Some(-6.0);
+            recording.mic_level_percent = db_to_percent(-6.0);
+            recording.call_level_db = Some(-3.0);
+            recording.call_level_percent = db_to_percent(-3.0);
+            let quiet = paint(&mut recording, width, height);
+            assert_padded_line(&quiet[4], &meter_line(width, "Mic", "live", 0, "live"));
+            assert_padded_line(&quiet[5], &meter_line(width, "Call", "live", 0, "live"));
+            assert!(
+                !quiet[4].contains('%') && !quiet[4].contains("dB") && !quiet[4].contains('█'),
+                "{}",
+                quiet[4]
+            );
+            assert!(
+                !quiet[5].contains('%') && !quiet[5].contains("dB") && !quiet[5].contains('█'),
+                "{}",
+                quiet[5]
+            );
+            assert_padded_line(&quiet[8], " Recording · mic live · call live · quiet");
+            assert!(
+                !quiet[8].contains('%') && !quiet[8].contains("dB"),
+                "{}",
+                quiet[8]
+            );
+            assert_eq!(header_slot(&quiet[1]), expected_slot("REC", "12:04", false));
+
+            recording.mic_level_db = Some(-30.0);
+            recording.mic_level_percent = db_to_percent(-30.0);
+            let held = paint(&mut recording, width, height);
+            assert_eq!(held[4], quiet[4], "quiet mic row must stay put");
+            assert_eq!(held[5], quiet[5], "quiet call row must stay put");
+            assert_eq!(held[8], quiet[8], "quiet status must stay put");
+
+            let mut full = pinned_app();
+            full.state = CaptureState::Recording;
+            full.mic_level_db = Some(0.0);
+            full.mic_level_percent = db_to_percent(0.0);
+            full.call_level_db = Some(-60.0);
+            let _tx = attach_recorders(&mut full);
+            let grid = paint(&mut full, width, height);
+            assert_padded_line(&grid[4], &meter_line(width, "Mic", "100%", 100, "live"));
+            assert_eq!(
+                bar_column(&grid[4]),
+                bar_column(&meter_line(width, "Mic", "-18.1 dB", 100, "live"))
+                    .map(|column| column + 1),
+                "full-scale bar moved off the dB-era column\n{}",
+                grid[4]
+            );
+            assert_padded_line(
+                &grid[5],
+                &meter_line(width, "Call", "silent", 0, "no level"),
+            );
+            assert!(!grid[4].contains("dB") && !grid[5].contains("dB"));
+
+            let mut floor = pinned_app();
+            floor.state = CaptureState::Recording;
+            floor.mic_level_db = Some(-59.9);
+            floor.mic_level_percent = db_to_percent(-59.9);
+            assert_eq!(floor.mic_level_percent, 0);
+            let _tx = attach_recorders(&mut floor);
+            let grid = paint(&mut floor, width, height);
+            assert!(grid[4].contains("1%"), "{}", grid[4]);
+            assert!(!grid[4].contains("0%"), "{}", grid[4]);
+            assert_padded_line(
+                &grid[8],
+                " Recording · mic live 1% · call silent · meter cleared",
+            );
+        }
+    }
+
+    #[test]
+    fn long_ended_failure_status_is_not_truncated() {
+        let failure = "Analysis failed: grok exited with status 1: Error: Not signed in. Run: grok auth login, then start the take again. Notes were not written.";
+        let tail = "Notes were not written.";
+
+        for (width, height) in PINNED_SIZES {
+            let mut ended = pinned_app();
+            ended.state = CaptureState::Ended;
+            ended.accumulated = Duration::from_secs(12 * 60 + 34);
+            ended.toast = failure.to_string();
+            let grid = paint(&mut ended, width, height);
+            let rows = status_content(&grid);
+            let body: String = rows.iter().map(|row| inner_text(row)).collect();
+            assert!(
+                rows.len() >= 2,
+                "{width}x{height} status stayed one line: {rows:?}"
+            );
+            assert!(
+                body.contains(tail) && body.contains("Run:") && body.contains("Not signed in"),
+                "{width}x{height} clipped the failure:\n{body}"
+            );
+            assert!(grid[7].contains(" Status "), "{}", grid[7]);
+            assert!(grid[4].contains("Mic") && grid[5].contains("Call"));
+            assert_eq!(
+                header_slot(&grid[1]),
+                expected_slot("ENDED", "12:34", false)
+            );
+            assert_padded_line(
+                &grid[(height - 2) as usize],
+                " Enter  continue     s  append/new     q  quit",
+            );
+            let buffer = paint_buffer(&mut ended, width, height);
+            assert_eq!(cell_of(&buffer, 7, "Status").fg, Color::Red);
+            assert_eq!(cell_of(&buffer, 8, "Analysis").fg, Color::Red);
+
+            let mut recording = pinned_app();
+            recording.state = CaptureState::Recording;
+            recording.accumulated = Duration::from_secs(12 * 60 + 4);
+            recording.toast = failure.to_string();
+            let _tx = attach_recorders(&mut recording);
+            let grid = paint(&mut recording, width, height);
+            let rows = status_content(&grid);
+            assert_eq!(
+                rows.len(),
+                1,
+                "{width}x{height} recording status box grew: {rows:?}"
+            );
+            assert!(grid[4].contains("Mic") && grid[5].contains("Call"));
+            assert_eq!(header_slot(&grid[1]), expected_slot("REC", "12:04", false));
+            assert_padded_line(
+                &grid[(height - 2) as usize],
+                " Enter  end     Space  mute     n  note     q  quit",
+            );
+
+            let mut ready = pinned_app();
+            ready.state = CaptureState::Ready;
+            ready.session_path = None;
+            ready.accumulated = Duration::ZERO;
+            ready.toast = failure.to_string();
+            let grid = paint(&mut ready, width, height);
+            assert_eq!(
+                status_content(&grid).len(),
+                1,
+                "{width}x{height} ready status box grew"
+            );
+            assert_eq!(
+                header_slot(&grid[1]),
+                expected_slot("READY", "00:00", false)
+            );
+            assert_padded_line(
+                &grid[(height - 2) as usize],
+                " Enter  start     c  consent     q  quit",
+            );
+
+            let mut broken = pinned_app();
+            broken.state = CaptureState::Ended;
+            broken.accumulated = Duration::from_secs(12 * 60 + 34);
+            broken.toast = "Analysis failed: Not signed in.\nRun: grok auth login".to_string();
+            let grid = paint(&mut broken, width, height);
+            let body: String = status_content(&grid)
+                .iter()
+                .map(|row| inner_text(row))
+                .collect();
+            assert!(body.contains("Not signed in."), "{body}");
+            assert!(body.contains("Run: grok auth login"), "{body}");
+            assert!(!body.contains("in.Run"), "{body}");
+
+            let mut long = pinned_app();
+            long.state = CaptureState::Ended;
+            long.accumulated = Duration::from_secs(12 * 60 + 34);
+            let mut words = vec!["Analysis".to_string(), "failed:".to_string()];
+            for n in 0..400 {
+                words.push(format!("word{n}"));
+            }
+            words.push("GROKAUTHLOGIN".to_string());
+            long.toast = words.join(" ");
+            let grid = paint(&mut long, width, height);
+            let screen = grid.join("\n");
+            assert!(
+                screen.contains("GROKAUTHLOGIN"),
+                "{width}x{height} hid the failure tail:\n{screen}"
+            );
+            assert!(
+                !screen.contains("word0"),
+                "{width}x{height} kept the start of a long failure and clipped the tail"
             );
         }
     }
