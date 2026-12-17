@@ -62,14 +62,22 @@ fn names(paths: &[PathBuf]) -> Vec<String> {
         .collect()
 }
 
+/// `0 <= transcribed_take <= completed_take <= take_count`.
+fn capture_progress_counts() -> impl Strategy<Value = (u32, u32, u32)> {
+    (0u32..40).prop_flat_map(|take_count| {
+        (0..=take_count).prop_flat_map(move |completed_take| {
+            (0..=completed_take)
+                .prop_map(move |transcribed_take| (take_count, completed_take, transcribed_take))
+        })
+    })
+}
+
 proptest! {
     #![proptest_config(prop_cases(8))]
     #[test]
     fn the_writer_keeps_the_last_capture_progress(
-        take_count in 0u32..40,
-        completed_take in 0u32..40,
+        (take_count, completed_take, transcribed_take) in capture_progress_counts(),
         elapsed_ms in 0u64..500_000,
-        transcribed_take in 0u32..40,
         later_elapsed in 0u64..500_000,
     ) {
         let scratch = Scratch::new("progress");

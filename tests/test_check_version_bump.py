@@ -6,36 +6,15 @@ src/ bump, or a Cargo.lock mismatch is accepted.
 
 from __future__ import annotations
 
-import os
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 
+from tests.git_env import without_hook_git
+
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "check_version_bump.py"
-
-
-_HOOK_GIT_VARS = (
-    "GIT_DIR",
-    "GIT_INDEX_FILE",
-    "GIT_WORK_TREE",
-    "GIT_OBJECT_DIRECTORY",
-    "GIT_COMMON_DIR",
-    "GIT_CONFIG_PARAMETERS",
-    "GIT_CONFIG_COUNT",
-)
-
-
-def _scrubbed_env() -> dict[str, str]:
-    """Drop hook-exported git vars so fixture commits never hit the outer repo."""
-    env = {k: v for k, v in os.environ.items()}
-    for name in _HOOK_GIT_VARS:
-        env.pop(name, None)
-    for key in list(env):
-        if key.startswith("GIT_CONFIG_KEY_") or key.startswith("GIT_CONFIG_VALUE_"):
-            env.pop(key, None)
-    return env
 
 
 def git(cwd: Path, *args: str) -> str:
@@ -45,7 +24,7 @@ def git(cwd: Path, *args: str) -> str:
         check=True,
         capture_output=True,
         text=True,
-        env=_scrubbed_env(),
+        env=without_hook_git(),
     )
     return result.stdout
 
@@ -92,7 +71,7 @@ def run_check(
     *args: str,
     env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    merged = {**os.environ}
+    merged = without_hook_git()
     merged.pop("RECALL_SEMVER_LABEL", None)
     if env:
         merged.update(env)

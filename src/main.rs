@@ -1,3 +1,4 @@
+mod agent_launch;
 mod analysis;
 mod audio;
 mod capture_sources;
@@ -24,9 +25,12 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use agent_launch::{
+    command_from_prepared, missing_program_message, program_is_available, resolved_program,
+};
 use analysis::{
-    analyze, chat_argv, chat_launch_profile, known_agents, AnalyzeOptions, AnalyzeTarget,
-    DEFAULT_CHAT_PROMPT,
+    analyze, chat_launch_profile, known_agents, prepare_chat_command, AnalyzeOptions,
+    AnalyzeTarget, DEFAULT_CHAT_PROMPT,
 };
 use audio::live_capture_block_reason;
 use capture_sources::{detect_sources, probe_audio_tap};
@@ -354,28 +358,31 @@ fn run_chat(args: Vec<String>, tui_defaults: &TuiOptions) {
         }
     };
 
-    let profile = match chat_launch_profile(&options.agent) {
-        Some(profile) => profile,
-        None => {
-            eprintln!(
-                "Unknown agent '{}'. Use {}.",
-                options.agent,
-                known_agents().join(", ")
-            );
-            std::process::exit(2);
-        }
-    };
+    if chat_launch_profile(&options.agent).is_none() {
+        eprintln!(
+            "Unknown agent '{}'. Use {}.",
+            options.agent,
+            known_agents().join(", ")
+        );
+        std::process::exit(2);
+    }
 
     if let Some(reason) = live_capture_block_reason(&options.session_path) {
         eprintln!("{reason}");
         std::process::exit(2);
     }
 
-    if !binary_exists(profile.command) {
-        eprintln!(
-            "Missing `{command}` on PATH. Install it, or run recall agents doctor.",
-            command = profile.command
-        );
+    let prepared = match prepare_chat_command(&options.agent, &options.launch, DEFAULT_CHAT_PROMPT)
+    {
+        Ok(prepared) => prepared,
+        Err(message) => {
+            eprintln!("{message}");
+            std::process::exit(2);
+        }
+    };
+
+    if !program_is_available(&prepared.program) {
+        eprintln!("{}", missing_program_message(&prepared.program));
         std::process::exit(1);
     }
 
@@ -391,11 +398,7 @@ fn run_chat(args: Vec<String>, tui_defaults: &TuiOptions) {
         std::process::exit(2);
     }
 
-    let argv = chat_argv(&profile, DEFAULT_CHAT_PROMPT);
-    let mut command = Command::new(&argv[0]);
-    if argv.len() > 1 {
-        command.args(&argv[1..]);
-    }
+    let mut command = command_from_prepared(&prepared);
     command
         .current_dir(&options.session_path)
         .stdin(Stdio::inherit())
@@ -409,7 +412,7 @@ fn run_chat(args: Vec<String>, tui_defaults: &TuiOptions) {
             }
         }
         Err(error) => {
-            eprintln!("Failed to start `{}`: {error}", profile.command);
+            eprintln!("Failed to start `{}`: {error}", prepared.program);
             std::process::exit(1);
         }
     }
@@ -418,6 +421,7 @@ fn run_chat(args: Vec<String>, tui_defaults: &TuiOptions) {
 struct ChatOptions {
     session_path: PathBuf,
     agent: String,
+    launch: agent_launch::AgentLaunchConfig,
 }
 
 fn parse_chat_options(args: Vec<String>, tui_defaults: &TuiOptions) -> Result<ChatOptions, String> {
@@ -465,6 +469,7 @@ fn parse_chat_options(args: Vec<String>, tui_defaults: &TuiOptions) -> Result<Ch
             known_agents().join(", ")
         )
     })?;
+    let launch = config.analysis.launches.get(&agent);
 
     let session_path =
         match target.unwrap_or(None) {
@@ -489,6 +494,7 @@ fn parse_chat_options(args: Vec<String>, tui_defaults: &TuiOptions) -> Result<Ch
     Ok(ChatOptions {
         session_path,
         agent,
+        launch,
     })
 }
 
@@ -501,9 +507,12 @@ fn run_agents(args: Vec<String>) {
             }
         }
         [command] if command == "doctor" => {
+            let config = RecallConfig::load();
             println!("Recall agent doctor");
             for agent in known_agents() {
-                let status = if binary_exists(agent) {
+                let launch = config.analysis.launches.get(agent);
+                let program = resolved_program(agent, &launch);
+                let status = if program_is_available(&program) {
                     "found"
                 } else {
                     "missing"
@@ -933,6 +942,9 @@ fn parse_session_document_args(
 
 fn parse_leading_tui_defaults(args: Vec<String>) -> Result<(TuiOptions, Vec<String>), String> {
     let config = RecallConfig::load();
+    for warning in &config.warnings {
+        eprintln!("warning: {warning}");
+    }
     let mut options = tui_options_from_config(&config);
     let mut remainder = Vec::new();
     let mut iter = args.into_iter().peekable();
@@ -1348,6 +1360,7 @@ fn parse_analyze_options(
             known_agents().join(", ")
         )
     })?;
+    let launch = config.analysis.launches.get(&agent);
     if preset.is_empty() {
         preset = config
             .analysis
@@ -1362,6 +1375,7 @@ fn parse_analyze_options(
         preset,
         dry_run,
         generation,
+        launch,
     })
 }
 

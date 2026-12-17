@@ -1,0 +1,2 @@
+places-file-empty yes
+checkout-sessions-untouched yes
