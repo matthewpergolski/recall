@@ -18,7 +18,7 @@ Built-in profiles:
 | Cline | `cline --json <prompt>` | NDJSON |
 | Codex | `codex exec --json <prompt>` | JSON |
 | Claude | `claude --bare -p <prompt> --output-format json` | JSON |
-| OpenCode | `opencode run --format json --pure --title Recall analysis --file <transcript.md> <prompt>` | NDJSON events |
+| OpenCode | `opencode run --format json --pure --title Recall analysis <prompt>` | NDJSON events |
 | Pi | `pi --mode json --no-session <prompt>` | NDJSON events |
 
 A configured `arg` list is inserted into the command above. See [Launch flags, wrapper, and environment](#launch-flags-wrapper-and-environment).
@@ -38,7 +38,7 @@ Install Pi:
 npm install -g --ignore-scripts @earendil-works/pi-coding-agent
 ```
 
-OpenCode is whatever `opencode` binary is already on your `PATH`. Authenticate it the same way you would for interactive use (`opencode auth login`).
+OpenCode is whatever `opencode` binary is already on your `PATH`. Authenticate it the same way you would for interactive use (`opencode auth login`). The prompt already contains the transcript. Recall does not pass `--file`: OpenCode 1.x reads that option as a list of paths and would take the prompt as a second path.
 
 ## Manual Analysis
 
