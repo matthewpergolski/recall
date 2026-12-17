@@ -2440,9 +2440,29 @@ impl App {
             .to_string()
     }
 
+    /// Stop the take clock. `started_at` is the running start, so it belongs
+    /// only to `Recording`.
+    fn leave_recording_clock(&mut self) {
+        self.state = CaptureState::Ended;
+        self.started_at = None;
+        self.assert_capture_clock();
+    }
+
+    fn assert_capture_clock(&self) {
+        debug_assert!(
+            self.capture_clock_holds(),
+            "the recording clock runs only while a take is recording"
+        );
+    }
+
+    fn capture_clock_holds(&self) -> bool {
+        matches!(self.state, CaptureState::Recording) == self.started_at.is_some()
+    }
+
     fn start_capture(&mut self) -> io::Result<()> {
         if matches!(self.state, CaptureState::Recording) {
             self.toast = "Session is already active.".to_string();
+            self.assert_capture_clock();
             return Ok(());
         }
 
@@ -2487,7 +2507,7 @@ impl App {
             Ok(lock) => self.capture_lock = Some(lock),
             Err(error) => {
                 self.session_path = Some(session.path);
-                self.state = CaptureState::Ended;
+                self.leave_recording_clock();
                 self.toast = error.to_string();
                 return Ok(());
             }
@@ -2541,6 +2561,7 @@ impl App {
             self.live_notes.push(failure);
         }
 
+        self.assert_capture_clock();
         Ok(())
     }
 
@@ -2556,6 +2577,7 @@ impl App {
     fn continue_capture(&mut self) -> io::Result<()> {
         if matches!(self.state, CaptureState::Recording) {
             self.toast = "Session is already active.".to_string();
+            self.assert_capture_clock();
             return Ok(());
         }
 
@@ -2577,7 +2599,7 @@ impl App {
         match acquire_capture_lock(&session_path) {
             Ok(lock) => self.capture_lock = Some(lock),
             Err(error) => {
-                self.state = CaptureState::Ended;
+                self.leave_recording_clock();
                 self.ended_at = Some(Instant::now());
                 self.toast = error.to_string();
                 return Ok(());
@@ -2630,6 +2652,7 @@ impl App {
             self.live_notes.push(failure);
         }
 
+        self.assert_capture_clock();
         Ok(())
     }
 
@@ -2853,6 +2876,7 @@ impl App {
                             self.completed_take
                         );
                         self.live_notes.push(self.toast.clone());
+                        self.assert_capture_clock();
                         return;
                     }
                     if self.completed_take == 1 {
@@ -2860,6 +2884,7 @@ impl App {
                     }
                 }
                 self.capture_lock = None;
+                self.assert_capture_clock();
                 self.start_transcription_job();
             }
             _ => {
@@ -6893,6 +6918,19 @@ mod tests {
 
     fn enter_key() -> KeyEvent {
         KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn a_blocked_start_stops_the_recording_clock() {
+        let mut app = test_app(PathBuf::from("/tmp/recall-blocked-start"));
+        app.state = CaptureState::Ready;
+        app.started_at = Some(Instant::now());
+        app.accumulated = Duration::from_secs(5);
+        app.leave_recording_clock();
+        assert_eq!(app.state, CaptureState::Ended);
+        assert!(app.capture_clock_holds(), "started_at={:?}", app.started_at);
+        assert_eq!(app.elapsed(), Duration::from_secs(5));
+        assert_eq!(app.status_label(), "ENDED");
     }
 
     #[test]

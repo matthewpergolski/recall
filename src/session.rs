@@ -1693,6 +1693,8 @@ mod tests {
         );
         assert!(!session.id.contains("-et-"), "{}", session.id);
         assert!(session.path.join("meeting.md").exists());
+        assert!(!session.path.join("audio/mic.m4a").exists());
+        assert!(!session.path.join("audio/call.m4a").exists());
         assert!(session.path.join("transcript.md").exists());
         assert!(session.path.join("audio").is_dir());
         assert!(session.path.join(".recall/metadata.json").exists());
