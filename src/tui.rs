@@ -7449,7 +7449,6 @@ mod tests {
             message: None,
             text: None,
             volatile: None,
-            revision: None,
         }
     }
 

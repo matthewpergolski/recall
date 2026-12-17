@@ -1,8 +1,11 @@
+use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use serde::Deserialize;
+
+use crate::session::logs_dir;
 
 #[derive(Debug, Clone)]
 pub struct SourceSummary {
@@ -142,26 +145,18 @@ struct ClipboardImageResponse {
 pub fn write_clipboard_image(out_path: &Path) -> io::Result<ClipboardImageOutcome> {
     let out = out_path.to_string_lossy();
     let output = run_helper_args(&["clipboard-image", "--out", out.as_ref()])?;
-    match parse_clipboard_image_output(&output.stdout) {
-        Ok(outcome) => Ok(outcome),
-        Err(error) => {
-            if output.status.success() {
-                Err(error)
-            } else {
-                let stderr = command_error(&output.stderr);
-                if stderr == "helper exited with no error output" {
-                    Err(error)
-                } else {
-                    Err(io::Error::other(format!("{error}; {stderr}")))
-                }
-            }
-        }
-    }
+    let parsed = parse_clipboard_image_output(&output.stdout);
+    clipboard_result(output, parsed)
 }
 
 pub fn read_clipboard_text() -> io::Result<ClipboardTextOutcome> {
     let output = run_helper_args(&["clipboard-text"])?;
-    match parse_clipboard_text_output(&output.stdout) {
+    let parsed = parse_clipboard_text_output(&output.stdout);
+    clipboard_result(output, parsed)
+}
+
+fn clipboard_result<T>(output: std::process::Output, parsed: io::Result<T>) -> io::Result<T> {
+    match parsed {
         Ok(outcome) => Ok(outcome),
         Err(error) => {
             if output.status.success() {
@@ -272,14 +267,31 @@ fn run_helper_args(args: &[&str]) -> io::Result<std::process::Output> {
     }
 }
 
-fn helper_binary(helper_dir: &Path) -> Option<PathBuf> {
-    [
+pub(crate) fn capture_helper_candidates(helper_dir: &Path) -> Vec<PathBuf> {
+    vec![
         helper_dir.join(".build/debug/recall-capture"),
         helper_dir.join(".build/arm64-apple-macosx/debug/recall-capture"),
         helper_dir.join(".build/x86_64-apple-macosx/debug/recall-capture"),
     ]
-    .into_iter()
-    .find(|path| path.exists())
+}
+
+pub(crate) fn helper_binary(helper_dir: &Path) -> Option<PathBuf> {
+    capture_helper_candidates(helper_dir)
+        .into_iter()
+        .find(|path| path.exists())
+}
+
+pub(crate) fn helper_stderr(session_dir: &Path, file_name: &str) -> Stdio {
+    let dir = logs_dir(session_dir);
+    if fs::create_dir_all(&dir).is_err() {
+        return Stdio::null();
+    }
+    fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join(file_name))
+        .map(Stdio::from)
+        .unwrap_or_else(|_| Stdio::null())
 }
 
 fn command_error(stderr: &[u8]) -> String {

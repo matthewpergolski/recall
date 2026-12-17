@@ -761,6 +761,20 @@ pub fn latest_session(storage_dir: &Path) -> io::Result<PathBuf> {
         })
 }
 
+pub(crate) fn resolve_named_or_latest(
+    storage_dir: Option<&Path>,
+    session: Option<&Path>,
+) -> io::Result<PathBuf> {
+    if let Some(path) = session {
+        return session_from_arg(storage_dir, path);
+    }
+    let storage_dir = match storage_dir {
+        Some(path) => path.to_path_buf(),
+        None => default_storage_dir()?,
+    };
+    latest_session(&storage_dir)
+}
+
 pub fn is_session_dir(path: &Path) -> bool {
     path.is_dir() && metadata_path(path).exists()
 }
@@ -1308,7 +1322,7 @@ fn slugify(title: &str) -> String {
     }
 }
 
-fn unique_session_path(parent: &Path, base_name: &str) -> PathBuf {
+pub(crate) fn unique_session_path(parent: &Path, base_name: &str) -> PathBuf {
     let mut candidate = parent.join(base_name);
     if !candidate.exists() {
         return candidate;
