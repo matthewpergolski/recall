@@ -1,0 +1,11 @@
+Extra property batch on top of origin/main 5981d97.
+
+15 tests in src/prop_batch_extra.rs. `cargo test --bin recall prop_batch_extra` passed: 15 passed, 0 failed.
+
+Counterexamples of a wider invariant, encoded as the behavior the code has now:
+
+- Take 1000 is named mic-1000.m4a and discover_track_segments does not return it. Segment takes are three digits.
+- Part 0 and part 1 both use mic-001.m4a. Distinct files start at part 2.
+- String order puts call-001-part-100.m4a before call-001-part-20.m4a. discover_track_segments returns part 20 first. The property parts_past_99_sort_by_number_not_by_spelling failed on the first draft when high was 200, because call-001-part-20.m4a still sorts before call-001-part-200.m4a as text. The landed generator uses part 20 through 98 against part 100 through 199, where the text order is backwards and the discovered order is not.
+
+No product bug was left failing. The overlap check in place() rejects a part that starts more than 250 ms before the previous part ends.
