@@ -19,13 +19,17 @@ use crossterm::execute;
 use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Gauge, List, ListItem, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph, Wrap};
 use ratatui::{DefaultTerminal, Frame};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use crate::agent_launch::{
+    command_from_prepared, missing_program_message, program_is_available, resolved_program,
+};
 use crate::analysis::{
-    analyze, chat_argv, chat_launch_profile, known_agents, maybe_rename_session_dir_for_title,
-    saved_overview, AnalysisOverview, AnalyzeOptions, AnalyzeTarget, DEFAULT_CHAT_PROMPT,
+    analyze, chat_launch_profile, known_agents, maybe_rename_session_dir_for_title,
+    prepare_chat_command, saved_overview, AnalysisOverview, AnalyzeOptions, AnalyzeTarget,
+    DEFAULT_CHAT_PROMPT,
 };
 use crate::audio::{
     acquire_capture_lock, copy_take1_aliases, earlier_takes_are_transcript_only,
@@ -38,6 +42,7 @@ use crate::capture_sources::{
     detect_sources, read_clipboard_text, write_clipboard_image, ClipboardImageOutcome,
     ClipboardTextOutcome, SourceSummary,
 };
+use crate::config::RecallConfig;
 use crate::mic_recorder::{clear_mute_mic, set_mute_mic, stop_mic_path, MicRecorder};
 use crate::session::{
     append_session_marker, append_session_note, append_session_note_with_images,
@@ -244,15 +249,6 @@ fn chat_handoff_after_restore(agent: &str, session_id: &str) -> Vec<ChatHandoffA
 fn emit_chat_privacy_warning(out: &mut impl Write, warning: &str) -> io::Result<()> {
     writeln!(out, "{warning}")?;
     out.flush()
-}
-
-fn command_on_path(name: &str) -> bool {
-    let Some(path) = std::env::var_os("PATH") else {
-        return false;
-    };
-    std::env::split_paths(&path)
-        .map(|dir| dir.join(name))
-        .any(|candidate| candidate.exists())
 }
 
 pub fn run_with_options(options: TuiOptions) -> io::Result<TuiExit> {
@@ -1798,17 +1794,29 @@ impl App {
             );
             return Ok(());
         };
-        if !command_on_path(profile.command) {
-            self.toast = format!(
-                "Missing `{command}` on PATH. Install it, or run recall agents doctor.",
-                command = profile.command
-            );
+        let launch = RecallConfig::load().analysis.launches.get(&plan.agent);
+        if let Some(error) = &launch.error {
+            self.toast = error.clone();
+            return Ok(());
+        }
+        // A missing program is reported before a live-capture block, matching
+        // the order this handoff used before launch config.
+        let program = resolved_program(profile.command, &launch);
+        if !program_is_available(&program) {
+            self.toast = missing_program_message(&program);
             return Ok(());
         }
         if let Some(reason) = live_capture_block_reason(&plan.session_path) {
             self.toast = reason;
             return Ok(());
         }
+        let prepared = match prepare_chat_command(&plan.agent, &launch, DEFAULT_CHAT_PROMPT) {
+            Ok(prepared) => prepared,
+            Err(message) => {
+                self.toast = message;
+                return Ok(());
+            }
+        };
         if let Err(error) = write_chat_context(&plan.session_path) {
             self.toast = format!("Failed to write chat context: {error}");
             return Ok(());
@@ -1832,11 +1840,7 @@ impl App {
                     }
                 }
                 ChatHandoffAfterRestore::Spawn => {
-                    let argv = chat_argv(&profile, DEFAULT_CHAT_PROMPT);
-                    let mut command = Command::new(&argv[0]);
-                    if argv.len() > 1 {
-                        command.args(&argv[1..]);
-                    }
+                    let mut command = command_from_prepared(&prepared);
                     command
                         .current_dir(&plan.session_path)
                         .stdin(Stdio::inherit())
@@ -1855,7 +1859,7 @@ impl App {
             Ok(status) => {
                 self.toast = format!(
                     "`{}` exited with status {}.",
-                    profile.command,
+                    prepared.program,
                     status
                         .code()
                         .map(|code| code.to_string())
@@ -1863,7 +1867,7 @@ impl App {
                 );
             }
             Err(error) => {
-                self.toast = format!("Failed to start `{}`: {error}", profile.command);
+                self.toast = format!("Failed to start `{}`: {error}", prepared.program);
             }
         }
         Ok(())
@@ -3115,6 +3119,9 @@ impl App {
                     } else if let Some(level_db) = event.level_db {
                         self.mic_level_db = Some(level_db);
                         self.mic_level_percent = db_to_percent(level_db);
+                    } else {
+                        self.mic_level_db = None;
+                        self.mic_level_percent = 0;
                     }
                 }
                 "recording_stopped" => {
@@ -3202,6 +3209,9 @@ impl App {
                     if let Some(level_db) = event.level_db {
                         self.call_level_db = Some(level_db);
                         self.call_level_percent = db_to_percent(level_db);
+                    } else {
+                        self.call_level_db = None;
+                        self.call_level_percent = 0;
                     }
                 }
                 "recording_stopped" => {
@@ -3486,6 +3496,7 @@ impl App {
 
         thread::spawn(move || {
             let original_session_path = session_path.clone();
+            let launch = RecallConfig::load().analysis.launches.get(&agent);
             let options = AnalyzeOptions {
                 target: AnalyzeTarget::Session(session_path),
                 storage_dir: None,
@@ -3493,6 +3504,7 @@ impl App {
                 preset,
                 dry_run: false,
                 generation: Some(generation),
+                launch,
             };
             match analyze(&options) {
                 Ok(result) => {
@@ -3795,284 +3807,373 @@ impl App {
         }
     }
 
-    fn meter_value(&self, offset: u64) -> u16 {
-        match self.state {
-            CaptureState::Recording => {
-                let wave = ((self.tick + offset) * 17) % 64;
-                26 + wave as u16
-            }
-            _ => 0,
-        }
-    }
-
     fn render(&mut self, frame: &mut Frame) {
         let area = frame.area();
         let footer_height = if self.note_draft.is_some() { 6 } else { 3 };
+        let decisions_height = if self.analysis_overview().is_some() {
+            6
+        } else {
+            3
+        };
         let main = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
                 Constraint::Length(3),
-                Constraint::Length(7),
-                Constraint::Min(5),
-                Constraint::Length(6),
+                Constraint::Length(4),
+                Constraint::Length(3),
+                Constraint::Min(4),
+                Constraint::Length(decisions_height),
                 Constraint::Length(footer_height),
             ])
             .split(area);
 
         self.render_header(frame, main[0]);
-
-        let top = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(48), Constraint::Percentage(52)])
-            .split(main[1]);
-        self.render_sources(frame, top[0]);
-        self.render_signal(frame, top[1]);
-
-        self.render_live_recall(frame, main[2]);
-
-        let bottom = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(48), Constraint::Percentage(52)])
-            .split(main[3]);
-        self.render_decisions(frame, bottom[0]);
-        self.render_actions(frame, bottom[1]);
-
-        self.render_footer(frame, main[4]);
+        self.render_levels(frame, main[1]);
+        self.render_status(frame, main[2]);
+        self.render_live_recall(frame, main[3]);
+        self.render_now(frame, main[4]);
+        self.render_footer(frame, main[5]);
     }
 
+    /// Right-hand header columns reserved for the state word, clock, and mute badge.
+    const HEADER_SLOT_COLS: usize = 22;
+
     fn render_header(&self, frame: &mut Frame, area: Rect) {
-        let status = format!("{} {}", self.status_label(), self.elapsed_label());
-        let consent = if self.consent_noted {
-            "consent: noted"
-        } else {
-            "consent: not noted"
-        };
-        let next = if self.append_next {
-            "next: append"
-        } else {
-            "next: new"
-        };
-        let audio = if self.keep_audio {
-            "audio: keep"
-        } else {
-            "audio: drop"
-        };
+        let block = Block::default().borders(Borders::ALL);
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        if inner.width == 0 || inner.height == 0 {
+            return;
+        }
+        let slot_width = (Self::HEADER_SLOT_COLS as u16).min(inner.width);
+        let chunks = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Min(0), Constraint::Length(slot_width)])
+            .split(inner);
+        frame.render_widget(Paragraph::new(self.header_left(chunks[0].width)), chunks[0]);
+        frame.render_widget(
+            Paragraph::new(Line::from(self.header_slot_spans())),
+            chunks[1],
+        );
+    }
+
+    fn header_left(&self, width: u16) -> Line<'static> {
+        let version_text = format!(" {}  ", env!("CARGO_PKG_VERSION"));
+        let fixed =
+            UnicodeWidthStr::width(" Recall ") + UnicodeWidthStr::width(version_text.as_str());
+        let title_cols = (width as usize).saturating_sub(fixed);
         let mut spans = vec![
             Span::styled(
                 " Recall ",
                 Style::default().fg(Color::Black).bg(Color::Cyan),
             ),
-            Span::styled(
-                format!(" {} ", env!("CARGO_PKG_VERSION")),
-                Style::default().fg(Color::DarkGray),
-            ),
-            Span::raw(" Local meeting memory"),
-            Span::raw(format!("  {}  ", self.title)),
-            Span::raw("  "),
-            Span::styled(
-                status,
-                Style::default()
-                    .fg(self.status_color())
-                    .add_modifier(Modifier::BOLD),
-            ),
+            Span::styled(version_text, Style::default().fg(Color::DarkGray)),
         ];
-        if self.mic_muted && matches!(self.state, CaptureState::Recording) {
-            spans.push(Span::raw("  "));
-            spans.push(Span::styled(
-                "MIC MUTED",
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD),
-            ));
+        if title_cols > 0 {
+            let title = pad_columns(&fit_one_row(&self.title, title_cols), title_cols);
+            spans.push(Span::raw(title));
         }
-        if self.live_transcript_enabled && matches!(self.state, CaptureState::Recording) {
-            spans.push(Span::raw("  "));
-            spans.push(Span::styled(
-                if self.live_transcript_visible {
-                    "live"
+        Line::from(spans)
+    }
+
+    fn header_slot_spans(&self) -> Vec<Span<'static>> {
+        let status = format!("  {} {}", self.status_label(), self.elapsed_label());
+        let status_style = Style::default()
+            .fg(self.status_color())
+            .add_modifier(Modifier::BOLD);
+        let muted = self.mic_muted && matches!(self.state, CaptureState::Recording);
+        if muted {
+            let badge = "  MIC MUTED";
+            let budget = Self::HEADER_SLOT_COLS.saturating_sub(UnicodeWidthStr::width(badge));
+            let status = pad_columns(&status, budget);
+            vec![
+                Span::styled(status, status_style),
+                Span::styled(
+                    badge,
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]
+        } else {
+            vec![Span::styled(
+                pad_columns(&status, Self::HEADER_SLOT_COLS),
+                status_style,
+            )]
+        }
+    }
+
+    fn render_levels(&self, frame: &mut Frame, area: Rect) {
+        let block = Block::default().title(" Levels ").borders(Borders::ALL);
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        if inner.height == 0 {
+            return;
+        }
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Length(1)])
+            .split(inner);
+        let width = area.width;
+        frame.render_widget(
+            Paragraph::new(self.level_line("Mic", self.mic_readout(), width)),
+            rows[0],
+        );
+        frame.render_widget(
+            Paragraph::new(self.level_line("Call", self.call_readout(), width)),
+            rows[1],
+        );
+    }
+
+    fn level_line(&self, name: &str, readout: LevelReadout, term_width: u16) -> String {
+        let columns = level_bar_columns(term_width, readout.note);
+        let value = pad_columns(&readout.value, 8);
+        format!(
+            " {name:<4}  {value} {}  {}",
+            level_bar(readout.percent, columns),
+            readout.note
+        )
+    }
+
+    fn mic_readout(&self) -> LevelReadout {
+        match self.state {
+            CaptureState::Ready => LevelReadout::idle("not recording"),
+            CaptureState::Ended => LevelReadout {
+                value: "saved".to_string(),
+                percent: 0,
+                note: "take ended",
+            },
+            CaptureState::Recording if self.mic_muted => LevelReadout {
+                value: "muted".to_string(),
+                percent: 0,
+                note: "Recall only",
+            },
+            CaptureState::Recording if self.mic_recorder.is_some() => {
+                LevelReadout::from_db(self.mic_level_db, self.mic_level_percent)
+            }
+            CaptureState::Recording => LevelReadout::idle("not recording"),
+        }
+    }
+
+    fn call_readout(&self) -> LevelReadout {
+        match self.state {
+            CaptureState::Ready => LevelReadout::idle("not recording"),
+            CaptureState::Ended => LevelReadout::idle("take ended"),
+            CaptureState::Recording if self.system_recorder.is_some() => {
+                LevelReadout::from_db(self.call_level_db, self.call_level_percent)
+            }
+            CaptureState::Recording => LevelReadout::idle("not recording"),
+        }
+    }
+
+    fn render_status(&self, frame: &mut Frame, area: Rect) {
+        frame.render_widget(
+            Paragraph::new(format!(" {}", self.status_sentence()))
+                .block(Block::default().title(" Status ").borders(Borders::ALL)),
+            area,
+        );
+    }
+
+    fn status_sentence(&self) -> String {
+        if let Some(alarm) = self.alarm_toast() {
+            return alarm.to_string();
+        }
+        match self.state {
+            CaptureState::Ready => {
+                let consent = if self.consent_noted {
+                    "noted"
                 } else {
-                    "live hidden"
-                },
-                Style::default().fg(Color::Gray),
-            ));
+                    "not noted"
+                };
+                format!("Ready · mic idle · call idle · consent {consent}")
+            }
+            CaptureState::Recording => self.recording_sentence(),
+            CaptureState::Ended => {
+                let next = if self.append_next {
+                    "next take appends"
+                } else {
+                    "next take is new"
+                };
+                format!(
+                    "Take ended {} · {} · {next}",
+                    self.elapsed_label(),
+                    self.ended_transcript_phrase()
+                )
+            }
         }
-        spans.extend([
-            Span::raw("  "),
-            Span::styled(consent, Style::default().fg(Color::Gray)),
-            Span::raw("  "),
-            Span::styled(next, Style::default().fg(Color::Gray)),
-            Span::raw("  "),
-            Span::styled(audio, Style::default().fg(Color::Gray)),
-        ]);
-        let title = Line::from(spans);
-        frame.render_widget(
-            Paragraph::new(title).block(Block::default().borders(Borders::ALL)),
-            area,
-        );
     }
 
-    fn render_sources(&self, frame: &mut Frame, area: Rect) {
-        let mut items = Vec::new();
-
-        items.push(ListItem::new(Line::from(vec![
-            Span::styled("Mic: ", Style::default().fg(Color::Cyan)),
-            Span::styled(self.active_mic_source_label(), self.mic_signal_color()),
-        ])));
-        items.push(ListItem::new(Line::from(vec![
-            Span::styled("Call: ", Style::default().fg(Color::Magenta)),
-            Span::styled(self.active_call_source_label(), self.call_signal_color()),
-        ])));
-        items.push(ListItem::new(Line::from(vec![
-            Span::styled("Scan: ", Style::default().fg(Color::Gray)),
-            Span::raw(if self.source_receiver.is_some() {
-                "refreshing likely apps"
-            } else {
-                self.sources.status.as_str()
-            }),
-        ])));
-        items.push(ListItem::new(Line::raw("")));
-        items.push(ListItem::new(Line::styled(
-            "Likely call apps",
-            Style::default().fg(Color::Gray),
-        )));
-
-        for app in self.sources.apps.iter().take(2) {
-            items.push(ListItem::new(Line::from(vec![
-                Span::styled("• ", Style::default().fg(Color::Magenta)),
-                Span::raw(app),
-            ])));
+    fn recording_sentence(&self) -> String {
+        let mic = self.mic_phrase();
+        let call = self.call_phrase();
+        if self.mic_muted && call.starts_with("call live") {
+            format!("Recording · {mic} · {call} · not muted in Zoom")
+        } else if call == "call silent" {
+            format!("Recording · {mic} · call silent · meter cleared")
+        } else {
+            format!("Recording · {mic} · {call}")
         }
-
-        frame.render_widget(
-            List::new(items).block(Block::default().title(" Sources ").borders(Borders::ALL)),
-            area,
-        );
     }
 
-    fn active_mic_source_label(&self) -> String {
+    fn mic_phrase(&self) -> String {
         if self.mic_muted && matches!(self.state, CaptureState::Recording) {
             return "MIC MUTED for Recall".to_string();
         }
-
         if let Some(warning) = &self.mic_capture_warning {
-            return warning.clone();
+            return format!("mic warning: {warning}");
         }
-
-        if let Some(device) = &self.mic_device_label {
-            if self.mic_recorder.is_some() {
-                return format!("active - {device}");
-            }
-            return format!("last - {device}");
-        }
-
         if self.mic_recorder.is_some() {
-            "active - default input".to_string()
-        } else {
-            self.sources
-                .microphones
-                .first()
-                .map(|device| format!("ready - {device}"))
-                .unwrap_or_else(|| "ready - default input".to_string())
+            return match self.mic_level_db {
+                Some(level_db) if level_is_audible(level_db) => {
+                    format!("mic live {}", format_level_db(level_db))
+                }
+                _ => "mic silent".to_string(),
+            };
         }
+        "mic idle".to_string()
     }
 
-    fn active_call_source_label(&self) -> String {
+    fn call_phrase(&self) -> String {
         if let Some(warning) = &self.system_capture_warning {
-            return warning.clone();
+            return format!("call warning: {warning}");
         }
-
         if self.system_recorder.is_some() {
-            "active - system audio, all apps".to_string()
-        } else if self.system_capture_failed {
-            "unavailable".to_string()
+            return match self.call_level_db {
+                Some(level_db) if level_is_audible(level_db) => {
+                    format!("call live {}", format_level_db(level_db))
+                }
+                _ => "call silent".to_string(),
+            };
+        }
+        if self.system_capture_failed {
+            return "call unavailable".to_string();
+        }
+        "call idle".to_string()
+    }
+
+    fn ended_transcript_phrase(&self) -> &'static str {
+        if self.transcription_status.failed {
+            "transcript failed"
+        } else if self.transcription_status.percent >= 100 && self.transcription_jobs.is_empty() {
+            "transcript ready"
+        } else if self.transcription_status.percent > 0 || !self.transcription_jobs.is_empty() {
+            "finalizing transcript"
         } else {
-            "ready - system audio, all apps".to_string()
+            "transcript idle"
         }
     }
 
-    fn render_signal(&self, frame: &mut Frame, area: Rect) {
-        let block = Block::default().title(" Signal ").borders(Borders::ALL);
-        let inner = block.inner(area);
-        frame.render_widget(block, area);
-
-        let inner_chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(1),
-                Constraint::Length(1),
-                Constraint::Length(1),
-                Constraint::Length(1),
-                Constraint::Length(1),
-                Constraint::Min(1),
-            ])
-            .split(inner);
-
-        frame.render_widget(
-            signal_gauge("Mic", self.mic_signal_value(), self.mic_signal_color()),
-            inner_chunks[0],
-        );
-        frame.render_widget(
-            signal_gauge("Call", self.call_signal_value(), self.call_signal_color()),
-            inner_chunks[1],
-        );
-        frame.render_widget(
-            signal_gauge(
-                "Text",
-                self.transcription_status.percent,
-                self.transcription_color(),
-            ),
-            inner_chunks[2],
-        );
-        frame.render_widget(
-            signal_gauge("Noise", self.meter_value(23) / 3, Color::Green),
-            inner_chunks[3],
-        );
-        frame.render_widget(
-            signal_gauge("AI", self.analysis_status.percent, self.analysis_color()),
-            inner_chunks[4],
-        );
-    }
-
-    fn mic_signal_value(&self) -> u16 {
-        if self.mic_muted {
-            0
-        } else if self.mic_recorder.is_some() {
-            self.mic_level_percent
-        } else {
-            self.meter_value(0)
+    fn alarm_toast(&self) -> Option<&str> {
+        let toast = self.toast.trim();
+        if toast.is_empty() {
+            return None;
         }
-    }
-
-    fn call_signal_value(&self) -> u16 {
-        if self.system_recorder.is_some() {
-            self.call_level_percent
-        } else if self.system_capture_failed {
-            0
-        } else {
-            self.meter_value(11)
-        }
-    }
-
-    fn mic_signal_color(&self) -> Color {
-        if (self.mic_muted && matches!(self.state, CaptureState::Recording))
-            || self.mic_capture_warning.is_some()
+        let lower = toast.to_ascii_lowercase();
+        if lower.contains("fail")
+            || lower.contains("could not")
+            || lower.contains("error")
+            || lower.contains("stopped")
         {
-            Color::Yellow
-        } else if self.mic_recorder.is_some() {
-            Color::Cyan
+            Some(toast)
         } else {
-            Color::Gray
+            None
         }
     }
 
-    fn call_signal_color(&self) -> Color {
-        if self.system_capture_failed || self.system_capture_warning.is_some() {
-            Color::Red
-        } else if self.system_recorder.is_some() {
-            Color::Magenta
+    fn render_now(&self, frame: &mut Frame, area: Rect) {
+        if self.analysis_overview().is_some() {
+            let bottom = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Percentage(48), Constraint::Percentage(52)])
+                .split(area);
+            self.render_decisions(frame, bottom[0]);
+            self.render_actions(frame, bottom[1]);
+            return;
+        }
+        frame.render_widget(
+            Paragraph::new(format!(" {}", self.now_line()))
+                .block(Block::default().title(" Decisions ").borders(Borders::ALL)),
+            area,
+        );
+    }
+
+    fn now_line(&self) -> String {
+        if self.resumed && matches!(self.state, CaptureState::Ended) {
+            return "Resumed previous session. Enter records another take in this session."
+                .to_string();
+        }
+        match self.state {
+            CaptureState::Ready => "No session yet. Enter starts the take.".to_string(),
+            CaptureState::Recording => self.recording_now_line(),
+            CaptureState::Ended if self.append_next => {
+                "Audio finalized. Enter records another take in this session.".to_string()
+            }
+            CaptureState::Ended => {
+                "Audio finalized. Enter starts a new session folder.".to_string()
+            }
+        }
+    }
+
+    /// Decisions copy uses the same live-or-silent facts as the status sentence.
+    /// A missing call recorder is not described as a call file.
+    fn recording_now_line(&self) -> String {
+        let take = self.take_index.max(1);
+        let mic_file = AudioTrack::Mic.segment_name(take);
+        let call_file = AudioTrack::Call.segment_name(take);
+        let mic_on = self.mic_recorder.is_some();
+
+        if self.mic_muted && self.call_is_live() {
+            return "Mic file is silence. Call file is still recording.".to_string();
+        }
+        if self.mic_muted && self.call_is_silent() {
+            return "Mic file is silence. Call is silent.".to_string();
+        }
+        if self.mic_muted {
+            return "Mic file is silence.".to_string();
+        }
+        if self.call_is_silent() && mic_on {
+            return "Call is silent. Mic is still recording.".to_string();
+        }
+        if self.call_is_silent() {
+            return "Call is silent.".to_string();
+        }
+        match (mic_on, self.system_recorder.is_some()) {
+            (true, true) => format!("Writing audio/{mic_file} and audio/{call_file}."),
+            (true, false) => format!("Writing audio/{mic_file}."),
+            (false, true) => format!("Writing audio/{call_file}."),
+            (false, false) => "No capture file is recording.".to_string(),
+        }
+    }
+
+    fn call_is_live(&self) -> bool {
+        self.system_recorder.is_some() && self.call_level_db.is_some_and(level_is_audible)
+    }
+
+    fn call_is_silent(&self) -> bool {
+        self.system_recorder.is_some() && !self.call_level_db.is_some_and(level_is_audible)
+    }
+
+    fn source_problem(&self) -> Option<&str> {
+        let status = self.sources.status.as_str();
+        let lower = status.to_ascii_lowercase();
+        if lower.contains("unavailable") || lower.contains("denied") || lower.contains("error") {
+            Some(status)
         } else {
-            Color::Gray
+            None
+        }
+    }
+
+    fn footer_keys(&self) -> String {
+        match self.state {
+            CaptureState::Ready => " Enter  start     c  consent     q  quit".to_string(),
+            CaptureState::Recording if self.mic_muted => {
+                " Space  unmute     Enter  end     q  quit".to_string()
+            }
+            CaptureState::Recording => {
+                " Enter  end     Space  mute     n  note     q  quit".to_string()
+            }
+            CaptureState::Ended => " Enter  continue     s  append/new     q  quit".to_string(),
         }
     }
 
@@ -4148,7 +4249,12 @@ impl App {
         if self.session_path.is_some() && !listening {
             lines.push(self.open_shortcuts_line());
         }
-        lines.push(self.capture_health_line());
+        if let Some(problem) = self.source_problem() {
+            lines.push(Line::styled(
+                problem.to_string(),
+                Style::default().fg(Color::Yellow),
+            ));
+        }
         if listening {
             if let Some(draft) = &self.note_draft {
                 lines.push(Line::from(vec![
@@ -4397,59 +4503,6 @@ impl App {
         lines
     }
 
-    fn capture_health_line(&self) -> Line<'static> {
-        let mic_state = if self.mic_muted && matches!(self.state, CaptureState::Recording) {
-            Span::styled(
-                "MIC MUTED for Recall (call still recording)",
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD),
-            )
-        } else if let Some(warning) = &self.mic_capture_warning {
-            Span::styled(
-                format!("Mic warning: {warning}"),
-                Style::default().fg(Color::Yellow),
-            )
-        } else if self.mic_recorder.is_some() {
-            let device = self
-                .mic_device_label
-                .clone()
-                .unwrap_or_else(|| "default input".to_string());
-            Span::styled(
-                format!("Mic active: {device}"),
-                Style::default().fg(Color::Cyan),
-            )
-        } else if let Some(device) = &self.mic_device_label {
-            Span::styled(
-                format!("Mic saved: {device}"),
-                Style::default().fg(Color::Gray),
-            )
-        } else {
-            Span::styled("Mic idle", Style::default().fg(Color::Gray))
-        };
-
-        let call_state = if let Some(warning) = &self.system_capture_warning {
-            Span::styled(
-                format!("Call warning: {warning}"),
-                Style::default().fg(Color::Red),
-            )
-        } else if self.system_recorder.is_some() {
-            Span::styled("Call active", Style::default().fg(Color::Magenta))
-        } else if self.system_capture_failed {
-            Span::styled("Call unavailable", Style::default().fg(Color::Red))
-        } else {
-            Span::styled("Call idle", Style::default().fg(Color::Gray))
-        };
-
-        Line::from(vec![
-            Span::styled("Capture: ", Style::default().fg(Color::Gray)),
-            mic_state,
-            Span::raw("  |  "),
-            call_state,
-        ])
-    }
-
     fn older_transcription_take(&self) -> Option<u32> {
         self.transcription_jobs
             .iter()
@@ -4666,52 +4719,8 @@ impl App {
             return;
         }
 
-        let help = Line::from(vec![
-            Span::styled(
-                " Enter ",
-                Style::default().fg(Color::Black).bg(Color::Green),
-            ),
-            Span::raw(" start/end/continue  "),
-            Span::styled(
-                " Space ",
-                Style::default().fg(Color::Black).bg(Color::Yellow),
-            ),
-            Span::raw(" mute  "),
-            Span::styled(" c ", Style::default().fg(Color::Black).bg(Color::Cyan)),
-            Span::raw(" consent  "),
-            Span::styled(" s ", Style::default().fg(Color::Black).bg(Color::Cyan)),
-            Span::raw(" append/new  "),
-            Span::styled(" k ", Style::default().fg(Color::Black).bg(Color::Cyan)),
-            Span::raw(" keep audio  "),
-            Span::styled(" m ", Style::default().fg(Color::Black).bg(Color::Magenta)),
-            Span::raw(" marker  "),
-            Span::styled(" t ", Style::default().fg(Color::Black).bg(Color::Magenta)),
-            Span::raw(" live  "),
-            Span::styled(" n ", Style::default().fg(Color::Black).bg(Color::Blue)),
-            Span::raw(" note  "),
-            Span::styled(" r ", Style::default().fg(Color::Black).bg(Color::Cyan)),
-            Span::raw(" refresh  "),
-            Span::styled(" a ", Style::default().fg(Color::Black).bg(Color::Green)),
-            Span::raw(" auto-ai  "),
-            Span::styled(" A ", Style::default().fg(Color::Black).bg(Color::Green)),
-            Span::raw(" agent  "),
-            Span::styled(" C ", Style::default().fg(Color::Black).bg(Color::Green)),
-            Span::raw(" chat  "),
-            Span::styled(" o ", Style::default().fg(Color::Black).bg(Color::Blue)),
-            Span::raw(" folder  "),
-            Span::styled(" O ", Style::default().fg(Color::Black).bg(Color::Blue)),
-            Span::raw(" meeting  "),
-            Span::styled(" q ", Style::default().fg(Color::Black).bg(Color::Gray)),
-            Span::raw(" quit  "),
-            Span::styled(
-                " Ctrl+C ",
-                Style::default().fg(Color::Black).bg(Color::Gray),
-            ),
-            Span::raw(" quit"),
-        ]);
-        let text = vec![Line::raw(&self.toast), help];
         frame.render_widget(
-            Paragraph::new(text).block(Block::default().borders(Borders::ALL)),
+            Paragraph::new(self.footer_keys()).block(Block::default().borders(Borders::ALL)),
             area,
         );
     }
@@ -5008,11 +5017,79 @@ fn analysis_action_lines(overview: &AnalysisOverview) -> Vec<String> {
     lines
 }
 
-fn signal_gauge(label: &'static str, percent: u16, color: Color) -> Gauge<'static> {
-    Gauge::default()
-        .label(format!("{label:<5} {percent:>3}%"))
-        .percent(percent.min(100))
-        .gauge_style(Style::default().fg(color).add_modifier(Modifier::BOLD))
+struct LevelReadout {
+    value: String,
+    percent: u16,
+    note: &'static str,
+}
+
+impl LevelReadout {
+    fn idle(note: &'static str) -> Self {
+        Self {
+            value: "idle".to_string(),
+            percent: 0,
+            note,
+        }
+    }
+
+    fn from_db(level_db: Option<f32>, stored_percent: u16) -> Self {
+        match level_db {
+            Some(level_db) if level_is_audible(level_db) => Self {
+                value: format_level_db(level_db),
+                percent: stored_percent.min(100),
+                note: "live",
+            },
+            _ => Self {
+                value: "silent".to_string(),
+                percent: 0,
+                note: "no level",
+            },
+        }
+    }
+}
+
+fn level_is_audible(level_db: f32) -> bool {
+    level_db.is_finite() && level_db > -60.0
+}
+
+fn format_level_db(level_db: f32) -> String {
+    let rounded = level_db.round();
+    if (level_db - rounded).abs() < 0.05 && rounded.abs() < 10_000.0 {
+        format!("{} dB", rounded as i32)
+    } else {
+        format!("{level_db:.1} dB")
+    }
+}
+
+fn pad_columns(text: &str, columns: usize) -> String {
+    let fitted = if UnicodeWidthStr::width(text) > columns {
+        fit_one_row(text, columns)
+    } else {
+        text.to_string()
+    };
+    let width = UnicodeWidthStr::width(fitted.as_str());
+    if width >= columns {
+        return fitted;
+    }
+    let mut out = fitted;
+    out.push_str(&" ".repeat(columns - width));
+    out
+}
+
+fn level_bar(percent: u16, columns: usize) -> String {
+    if columns == 0 {
+        return String::new();
+    }
+    let filled = ((columns * usize::from(percent)) + 50) / 100;
+    let filled = filled.min(columns);
+    format!("{}{}", "█".repeat(filled), "░".repeat(columns - filled))
+}
+
+fn level_bar_columns(term_width: u16, note: &str) -> usize {
+    let preferred = if term_width == 80 { 32 } else { 64 };
+    let inner = usize::from(term_width.saturating_sub(2));
+    let fixed = 16 + 2 + UnicodeWidthStr::width(note);
+    preferred.min(inner.saturating_sub(fixed))
 }
 
 fn db_to_percent(level_db: f32) -> u16 {
@@ -6884,12 +6961,15 @@ mod tests {
         let mut app = test_app(session_path.clone());
         app.state = CaptureState::Recording;
         app.started_at = Some(Instant::now());
-        app.mic_level_percent = 40;
+        app.mic_level_db = Some(-18.0);
+        app.mic_level_percent = db_to_percent(-18.0);
 
         app.handle_key(space_key()).unwrap();
         assert_eq!(app.state, CaptureState::Recording);
         assert!(app.mic_muted);
-        assert_eq!(app.mic_signal_value(), 0);
+        let muted = app.mic_readout();
+        assert_eq!(muted.value, "muted");
+        assert_eq!(muted.percent, 0);
         assert!(app.toast.contains("Mic muted for Recall"));
         assert!(app.toast.contains("You are not muted in Zoom/Teams."));
         assert!(app
@@ -7020,7 +7100,9 @@ mod tests {
         app.end_capture();
         assert_eq!(app.state, CaptureState::Ended);
         assert!(!app.mic_muted);
-        assert_eq!(app.mic_signal_value(), 0);
+        let ended = app.mic_readout();
+        assert_eq!(ended.value, "saved");
+        assert_eq!(ended.percent, 0);
         assert!(!crate::mic_recorder::mute_mic_path(&session_path).exists());
 
         let _ = fs::remove_dir_all(storage);
@@ -7033,8 +7115,11 @@ mod tests {
         let mut app = test_app(PathBuf::from("/tmp/recall-muted-meter"));
         app.state = CaptureState::Recording;
         app.mic_muted = true;
+        app.mic_level_db = Some(-12.0);
         app.mic_level_percent = 88;
-        assert_eq!(app.mic_signal_value(), 0);
+        let muted = app.mic_readout();
+        assert_eq!(muted.value, "muted");
+        assert_eq!(muted.percent, 0);
     }
     fn overview(tldr: Option<&str>, actions: &[&str]) -> AnalysisOverview {
         AnalysisOverview {
@@ -7252,5 +7337,446 @@ mod tests {
         assert!(app.analysis_status.overview.is_none());
         assert!(app.analysis_overview().is_none());
         let _ = fs::remove_dir_all(storage);
+    }
+
+    use crate::mic_recorder::MicEvent;
+    use crate::system_recorder::SystemEvent;
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    const PINNED_SIZES: [(u16, u16); 2] = [(80, 24), (120, 40)];
+
+    fn pinned_app() -> App {
+        let mut app = test_app(PathBuf::from("/tmp/recall-pinned-state"));
+        app.title = "Weekly design sync".to_string();
+        app.consent_noted = true;
+        app.append_next = true;
+        app.started_at = None;
+        app.toast = "Recording mic + system audio: /tmp/recall-tui-polish/session".to_string();
+        app
+    }
+
+    fn attach_recorders(app: &mut App) -> std::sync::mpsc::Sender<SystemEvent> {
+        let (mic, _mic_tx) = MicRecorder::harness();
+        let (call, call_tx) = SystemRecorder::harness();
+        app.mic_recorder = Some(mic);
+        app.system_recorder = Some(call);
+        call_tx
+    }
+
+    fn dump_frame(name: &str, grid: &[String]) {
+        let Ok(dir) = std::env::var("RECALL_PINNED_FRAMES") else {
+            return;
+        };
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            PathBuf::from(dir).join(name),
+            format!("{}\n", grid.join("\n")),
+        )
+        .unwrap();
+    }
+
+    fn paint(app: &mut App, width: u16, height: u16) -> Vec<String> {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal.draw(|frame| app.render(frame)).expect("draw");
+        let buffer = terminal.backend().buffer();
+        (0..height)
+            .map(|y| {
+                (0..width)
+                    .map(|x| buffer[(x, y)].symbol().to_string())
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn inner_text(row: &str) -> String {
+        let chars: Vec<char> = row.chars().collect();
+        if chars.len() < 2 {
+            return String::new();
+        }
+        chars[1..chars.len() - 1].iter().collect()
+    }
+
+    fn header_slot(row: &str) -> String {
+        let inner = inner_text(row);
+        let count = inner.chars().count();
+        inner.chars().skip(count.saturating_sub(22)).collect()
+    }
+
+    fn expected_slot(word: &str, clock: &str, muted: bool) -> String {
+        let raw = if muted {
+            format!("  {word} {clock}  MIC MUTED")
+        } else {
+            format!("  {word} {clock}")
+        };
+        format!("{raw:<22}")
+    }
+
+    fn level_bar(percent: u16, columns: usize) -> String {
+        let filled = ((columns * percent as usize) + 50) / 100;
+        let filled = filled.min(columns);
+        format!("{}{}", "█".repeat(filled), "░".repeat(columns - filled))
+    }
+
+    fn meter_line(width: u16, name: &str, value: &str, percent: u16, note: &str) -> String {
+        let columns = if width == 80 { 32 } else { 64 };
+        format!(
+            " {name:<4}  {value:<8} {}  {note}",
+            level_bar(percent, columns)
+        )
+    }
+
+    fn assert_padded_line(row: &str, text: &str) {
+        let inner = inner_text(row);
+        assert!(
+            inner.starts_with(text),
+            "expected line to start with {text:?}\nrow {row}"
+        );
+        let rest: String = inner.chars().skip(text.chars().count()).collect();
+        assert!(
+            rest.chars().all(|ch| ch == ' '),
+            "unexpected trailing glyphs {rest:?} after {text:?}\nrow {row}"
+        );
+    }
+
+    fn system_level(level_db: Option<f32>) -> SystemEvent {
+        SystemEvent {
+            event_type: "level".to_string(),
+            path: None,
+            elapsed_seconds: None,
+            level_db,
+            message: None,
+            text: None,
+            volatile: None,
+            revision: None,
+        }
+    }
+
+    fn mic_level(level_db: Option<f32>) -> MicEvent {
+        MicEvent {
+            event_type: "level".to_string(),
+            path: None,
+            elapsed_seconds: None,
+            level_db,
+            message: None,
+            device_name: None,
+            device_id: None,
+            text: None,
+            volatile: None,
+            revision: None,
+        }
+    }
+
+    #[test]
+    fn pinned_header_reserves_last_22_columns() {
+        for (width, height) in PINNED_SIZES {
+            let mut idle = pinned_app();
+            idle.state = CaptureState::Ready;
+            idle.accumulated = Duration::ZERO;
+            let grid = paint(&mut idle, width, height);
+            assert_eq!(grid.len(), height as usize);
+            assert_eq!(grid[1].chars().count(), width as usize);
+            assert_eq!(
+                header_slot(&grid[1]),
+                expected_slot("READY", "00:00", false)
+            );
+            assert!(grid[1].contains(env!("CARGO_PKG_VERSION")));
+            assert!(!grid[1].contains("Local meeting memory"), "{}", grid[1]);
+            assert!(!grid[1].contains("consent"), "{}", grid[1]);
+            assert!(!grid[1].contains("next:"), "{}", grid[1]);
+            assert!(!grid[1].contains("audio:"), "{}", grid[1]);
+
+            let mut recording = pinned_app();
+            recording.state = CaptureState::Recording;
+            recording.accumulated = Duration::from_secs(12 * 60 + 4);
+            let _tx = attach_recorders(&mut recording);
+            let grid = paint(&mut recording, width, height);
+            assert_eq!(header_slot(&grid[1]), expected_slot("REC", "12:04", false));
+            assert!(!grid[1].contains("MIC MUTED"), "{}", grid[1]);
+
+            let mut muted = pinned_app();
+            muted.state = CaptureState::Recording;
+            muted.accumulated = Duration::from_secs(12 * 60 + 4);
+            muted.mic_muted = true;
+            muted.title = "Weekly design sync and a much longer title that used to cover the badge"
+                .to_string();
+            let _tx = attach_recorders(&mut muted);
+            let grid = paint(&mut muted, width, height);
+            let slot = header_slot(&grid[1]);
+            assert_eq!(slot, expected_slot("REC", "12:04", true), "{slot}");
+            assert!(slot.contains("MIC MUTED"));
+            assert_eq!(slot.chars().count(), 22);
+            assert!(!inner_text(&grid[1]).contains("consent"));
+
+            let mut ended = pinned_app();
+            ended.state = CaptureState::Ended;
+            ended.accumulated = Duration::from_secs(12 * 60 + 34);
+            let grid = paint(&mut ended, width, height);
+            assert_eq!(
+                header_slot(&grid[1]),
+                expected_slot("ENDED", "12:34", false)
+            );
+        }
+    }
+
+    #[test]
+    fn pinned_levels_show_db_bar_and_word() {
+        for (width, height) in PINNED_SIZES {
+            let mut idle = pinned_app();
+            idle.state = CaptureState::Ready;
+            let grid = paint(&mut idle, width, height);
+            assert_padded_line(
+                &grid[4],
+                &meter_line(width, "Mic", "idle", 0, "not recording"),
+            );
+            assert_padded_line(
+                &grid[5],
+                &meter_line(width, "Call", "idle", 0, "not recording"),
+            );
+
+            let mut recording = pinned_app();
+            recording.state = CaptureState::Recording;
+            recording.accumulated = Duration::from_secs(12 * 60 + 4);
+            recording.mic_level_db = Some(-18.0);
+            recording.mic_level_percent = db_to_percent(-18.0);
+            recording.call_level_db = Some(-24.0);
+            recording.call_level_percent = db_to_percent(-24.0);
+            let _tx = attach_recorders(&mut recording);
+            let grid = paint(&mut recording, width, height);
+            assert_padded_line(&grid[4], &meter_line(width, "Mic", "-18 dB", 70, "live"));
+            assert_padded_line(&grid[5], &meter_line(width, "Call", "-24 dB", 60, "live"));
+            assert!(
+                !grid[4].contains('%'),
+                "mic meter must show dB, not a percent: {}",
+                grid[4]
+            );
+            assert!(
+                !grid[5].contains('%'),
+                "call meter must show dB, not a percent: {}",
+                grid[5]
+            );
+
+            let mut muted = pinned_app();
+            muted.state = CaptureState::Recording;
+            muted.mic_muted = true;
+            muted.mic_level_db = Some(f32::NEG_INFINITY);
+            muted.call_level_db = Some(-24.0);
+            muted.call_level_percent = db_to_percent(-24.0);
+            let _tx = attach_recorders(&mut muted);
+            let grid = paint(&mut muted, width, height);
+            assert_padded_line(
+                &grid[4],
+                &meter_line(width, "Mic", "muted", 0, "Recall only"),
+            );
+            assert_padded_line(&grid[5], &meter_line(width, "Call", "-24 dB", 60, "live"));
+
+            let mut ended = pinned_app();
+            ended.state = CaptureState::Ended;
+            let grid = paint(&mut ended, width, height);
+            assert_padded_line(
+                &grid[4],
+                &meter_line(width, "Mic", "saved", 0, "take ended"),
+            );
+            assert_padded_line(
+                &grid[5],
+                &meter_line(width, "Call", "idle", 0, "take ended"),
+            );
+        }
+    }
+
+    #[test]
+    fn pinned_null_call_level_after_minus_12_db_draws_silence() {
+        let mut problems = Vec::new();
+        for (width, height) in PINNED_SIZES {
+            let mut app = pinned_app();
+            app.state = CaptureState::Recording;
+            app.accumulated = Duration::from_secs(12 * 60 + 4);
+            app.take_index = 1;
+            let (mic, mic_tx) = MicRecorder::harness();
+            let (call, call_tx) = SystemRecorder::harness();
+            app.mic_recorder = Some(mic);
+            app.system_recorder = Some(call);
+            mic_tx.send(mic_level(Some(-18.0))).unwrap();
+            app.process_mic_events();
+            call_tx.send(system_level(Some(-12.0))).unwrap();
+            app.process_system_events();
+
+            let after_level = paint(&mut app, width, height);
+            let call_row = &after_level[5];
+            if !call_row.contains("-12 dB") || call_row.contains('%') || !call_row.contains('█') {
+                problems.push(format!(
+                    "{width}x{height} after -12 dB still lacks a dB bar: {call_row} db={:?}",
+                    app.call_level_db
+                ));
+            }
+
+            call_tx.send(system_level(None)).unwrap();
+            app.process_system_events();
+            let after_null = paint(&mut app, width, height);
+            let call_row = &after_null[5];
+            let status = &after_null[8];
+            let silent = meter_line(width, "Call", "silent", 0, "no level");
+            let inner = inner_text(call_row);
+            if !inner.starts_with(&silent)
+                || call_row.contains("-12")
+                || call_row.contains("80%")
+                || call_row.contains('█')
+                || app.call_level_db.is_some()
+            {
+                problems.push(format!(
+                    "{width}x{height} null levelDb left a stale call meter: {call_row} db={:?}",
+                    app.call_level_db
+                ));
+            }
+            if !status.contains("call silent") || status.contains("Call active") {
+                problems.push(format!(
+                    "{width}x{height} status still treats a silent call as active: {status}"
+                ));
+            }
+        }
+        assert!(problems.is_empty(), "{}", problems.join("\n"));
+    }
+
+    #[test]
+    fn pinned_status_and_footer_follow_the_state() {
+        for (width, height) in PINNED_SIZES {
+            let footer = (height - 2) as usize;
+            let decisions = (height - 5) as usize;
+
+            let mut idle = pinned_app();
+            idle.state = CaptureState::Ready;
+            idle.session_path = None;
+            let grid = paint(&mut idle, width, height);
+            dump_frame(&format!("{width}x{height}-idle.txt"), &grid);
+            assert_padded_line(&grid[8], " Ready · mic idle · call idle · consent noted");
+            assert_padded_line(&grid[decisions], " No session yet. Enter starts the take.");
+            assert_padded_line(&grid[footer], " Enter  start     c  consent     q  quit");
+            assert!(
+                !grid[footer].contains("start/end/continue"),
+                "{}",
+                grid[footer]
+            );
+            assert!(!grid[footer].contains("Recording mic"), "{}", grid[footer]);
+            assert!(!grid[8].contains("Call active"), "{}", grid[8]);
+
+            let mut recording = pinned_app();
+            recording.state = CaptureState::Recording;
+            recording.accumulated = Duration::from_secs(12 * 60 + 4);
+            recording.take_index = 1;
+            recording.mic_level_db = Some(-18.0);
+            recording.mic_level_percent = db_to_percent(-18.0);
+            recording.call_level_db = Some(-24.0);
+            recording.call_level_percent = db_to_percent(-24.0);
+            let _tx = attach_recorders(&mut recording);
+            let grid = paint(&mut recording, width, height);
+            dump_frame(&format!("{width}x{height}-recording.txt"), &grid);
+            assert_padded_line(&grid[8], " Recording · mic live -18 dB · call live -24 dB");
+            assert_padded_line(
+                &grid[decisions],
+                " Writing audio/mic-001.m4a and audio/call-001.m4a.",
+            );
+            assert_padded_line(
+                &grid[footer],
+                " Enter  end     Space  mute     n  note     q  quit",
+            );
+            assert!(!grid[footer].contains("Recording mic"), "{}", grid[footer]);
+            assert!(!grid[8].contains("Call active"), "{}", grid[8]);
+
+            let mut muted = pinned_app();
+            muted.state = CaptureState::Recording;
+            muted.accumulated = Duration::from_secs(12 * 60 + 4);
+            muted.mic_muted = true;
+            muted.call_level_db = Some(-24.0);
+            muted.call_level_percent = db_to_percent(-24.0);
+            let _tx = attach_recorders(&mut muted);
+            let grid = paint(&mut muted, width, height);
+            dump_frame(&format!("{width}x{height}-muted.txt"), &grid);
+            assert_padded_line(
+                &grid[8],
+                " Recording · MIC MUTED for Recall · call live -24 dB · not muted in Zoom",
+            );
+            assert_padded_line(
+                &grid[decisions],
+                " Mic file is silence. Call file is still recording.",
+            );
+            assert_padded_line(&grid[footer], " Space  unmute     Enter  end     q  quit");
+
+            let mut silent = pinned_app();
+            silent.state = CaptureState::Recording;
+            silent.accumulated = Duration::from_secs(12 * 60 + 4);
+            silent.mic_level_db = Some(-18.0);
+            silent.mic_level_percent = db_to_percent(-18.0);
+            silent.call_level_db = None;
+            let _tx = attach_recorders(&mut silent);
+            let grid = paint(&mut silent, width, height);
+            dump_frame(&format!("{width}x{height}-call-silent.txt"), &grid);
+            assert_padded_line(
+                &grid[8],
+                " Recording · mic live -18 dB · call silent · meter cleared",
+            );
+            assert!(!grid[8].contains("Call active"), "{}", grid[8]);
+            assert_padded_line(&grid[decisions], " Call is silent. Mic is still recording.");
+            assert_padded_line(
+                &grid[footer],
+                " Enter  end     Space  mute     n  note     q  quit",
+            );
+
+            let mut ended = pinned_app();
+            ended.state = CaptureState::Ended;
+            ended.accumulated = Duration::from_secs(12 * 60 + 34);
+            ended.transcription_status = TranscriptionStatus::queued();
+            let grid = paint(&mut ended, width, height);
+            dump_frame(&format!("{width}x{height}-take-ended.txt"), &grid);
+            assert_padded_line(
+                &grid[8],
+                " Take ended 12:34 · finalizing transcript · next take appends",
+            );
+            assert_padded_line(
+                &grid[decisions],
+                " Audio finalized. Enter records another take in this session.",
+            );
+            assert_padded_line(
+                &grid[footer],
+                " Enter  continue     s  append/new     q  quit",
+            );
+            assert!(
+                !grid[footer].contains("start/end/continue"),
+                "{}",
+                grid[footer]
+            );
+        }
+    }
+
+    #[test]
+    fn muted_without_a_call_recorder_does_not_claim_the_call_file_is_recording() {
+        let mut app = pinned_app();
+        app.state = CaptureState::Recording;
+        app.mic_muted = true;
+        app.system_recorder = None;
+        app.system_capture_failed = true;
+        let (mic, _mic_tx) = MicRecorder::harness();
+        app.mic_recorder = Some(mic);
+
+        let line = app.now_line();
+        assert!(
+            !line.to_ascii_lowercase().contains("call file"),
+            "mute with no call recorder must not say a call file is recording: {line}"
+        );
+        assert!(
+            !line.contains("call-"),
+            "mute with no call recorder must not name a call segment: {line}"
+        );
+
+        app.mic_muted = false;
+        let writing = app.now_line();
+        assert!(
+            !writing.contains("call-"),
+            "a missing call helper must not be named as a call file: {writing}"
+        );
+        assert!(
+            writing.contains("mic-001.m4a"),
+            "the mic file that is actually open should still be named: {writing}"
+        );
     }
 }

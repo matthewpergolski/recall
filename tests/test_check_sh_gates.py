@@ -15,6 +15,8 @@ import textwrap
 import unittest
 from pathlib import Path
 
+from tests.git_env import without_hook_git
+
 ROOT = Path(__file__).resolve().parents[1]
 CHECK_SH = ROOT / "scripts" / "check.sh"
 CHECK_IDENTITY = ROOT / "scripts" / "check_identity.py"
@@ -22,6 +24,8 @@ CHECK_PR_BODY = ROOT / "scripts" / "check_pr_body.py"
 CHECK_PR_RULES = ROOT / "scripts" / "pr_body_rules.py"
 CHECK_PR_SECTIONS = ROOT / "scripts" / "pr_body_sections.py"
 CHECK_VERSION = ROOT / "scripts" / "check_version_bump.py"
+GIT_ENV_PY = ROOT / "scripts" / "git_env.py"
+GIT_ENV_SH = ROOT / "scripts" / "git_env.sh"
 INSTALL_HOOKS = ROOT / "scripts" / "install-git-hooks.sh"
 
 NEUTRAL_NAME = "recall contributors"
@@ -60,37 +64,11 @@ GOOD_PR_BODY = textwrap.dedent(
 
     ## Review
 
-    Implementer: Grok 4.7
-    Reviewer: Claude Opus 4.6
-
     - none
 
     Head: `{head}`
     """
 )
-
-
-_HOOK_GIT_VARS = (
-    "GIT_DIR",
-    "GIT_INDEX_FILE",
-    "GIT_WORK_TREE",
-    "GIT_OBJECT_DIRECTORY",
-    "GIT_COMMON_DIR",
-    "GIT_CONFIG_PARAMETERS",
-    "GIT_CONFIG_COUNT",
-)
-
-
-def _scrubbed_env(extra: dict | None = None) -> dict[str, str]:
-    env = {k: v for k, v in os.environ.items()}
-    for name in _HOOK_GIT_VARS:
-        env.pop(name, None)
-    for key in list(env):
-        if key.startswith("GIT_CONFIG_KEY_") or key.startswith("GIT_CONFIG_VALUE_"):
-            env.pop(key, None)
-    if extra:
-        env.update(extra)
-    return env
 
 
 def git(cwd: Path, *args: str, env: dict | None = None) -> None:
@@ -100,7 +78,7 @@ def git(cwd: Path, *args: str, env: dict | None = None) -> None:
         check=True,
         capture_output=True,
         text=True,
-        env=_scrubbed_env(env),
+        env=without_hook_git(env),
     )
 
 
@@ -129,6 +107,8 @@ class CheckShGatesTests(unittest.TestCase):
         shutil.copy(CHECK_PR_RULES, scripts / "pr_body_rules.py")
         shutil.copy(CHECK_PR_SECTIONS, scripts / "pr_body_sections.py")
         shutil.copy(CHECK_VERSION, scripts / "check_version_bump.py")
+        shutil.copy(GIT_ENV_PY, scripts / "git_env.py")
+        shutil.copy(GIT_ENV_SH, scripts / "git_env.sh")
         shutil.copy(INSTALL_HOOKS, scripts / "install-git-hooks.sh")
         (scripts / "check.sh").chmod(0o755)
 
@@ -299,6 +279,7 @@ class CheckShGatesTests(unittest.TestCase):
                 check=True,
                 capture_output=True,
                 text=True,
+                env=without_hook_git(),
             ).stdout.strip()
             good = good_body_file(work, head)
             result = self._run_check_sh(

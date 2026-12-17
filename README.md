@@ -171,7 +171,7 @@ Start with a session title:
 recall --title "Project sync"
 ```
 
-When you press Enter to end a recording, Recall finalizes audio and starts local transcription automatically. The TUI shows transcript progress and the output path when ready. The header `next:` indicator (toggle with `s`, like consent) chooses what the next Enter does after ENDED: append another take in this folder, or start a new session.
+When you press Enter to end a recording, Recall finalizes audio and starts local transcription automatically. The TUI shows transcript progress and the output path when ready. After the take, the status line says whether the next take appends, and `s` toggles that. The footer shows `s` for append versus new. Append records another numbered take in this folder. New starts a new session folder.
 
 Quitting (`q` / Ctrl+C) leaves transcription and analysis running in the background, then prints a copy-paste resume command. Plain `recall` starts a new session; `recall --resume` reopens the latest folder, and `recall --resume <session-id>` reopens that meeting so Enter can append another take. The session id can be the folder name, the name without its leading 12-digit key, or any part of the name that matches one session. `recall transcribe`, `analyze`, `open`, and `export` take the same ids in place of `latest`.
 
@@ -261,6 +261,13 @@ default_agent = "grok"
 auto_analyze = true
 preset = "general"
 
+# Optional. One built-in id: grok, cline, codex, claude, opencode, or pi.
+# [analysis.claude]
+# command = "claude-bedrock"
+# arg = "--model"
+# arg = "us.anthropic.claude-sonnet-4-5"
+# env.AWS_REGION = "$AWS_REGION"
+
 [transcription]
 engine = "apple"          # default on Apple Silicon macOS 26+; "parakeet" or "whisper" to pin
 ffmpeg_bin = "~/Documents/Recall/tools/ffmpeg/bin/ffmpeg"
@@ -273,6 +280,8 @@ chunk_seconds = 600
 [live_transcription]
 enabled = true
 ```
+
+`default_agent` stays a bare built-in name. Extra arguments, a wrapper command, and environment variables for that agent go under `[analysis.<id>]`. Details are in `docs/AGENT_ANALYSIS.md`.
 
 For long recordings, Recall chunks each audio track before transcription. The default chunk size is 10 minutes:
 

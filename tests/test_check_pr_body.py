@@ -28,19 +28,16 @@ def load_mod():
     return mod
 
 
-def good_body(*, mention_products: bool = False) -> str:
-    products = ""
-    if mention_products:
-        products = "\nHooks cover Claude, Cursor, and Codex as product names in adapters.\n"
-    return f"""## TL;DR
+def good_body() -> str:
+    return """## TL;DR
 
 After merge, CI rejects unmarked or AI-attributed PR bodies.
-{products}
+
 ## How it works
 
 ```mermaid
 flowchart LR
-  A[PR body] --> B{{Shape and markers ok?}}
+  A[PR body] --> B{Shape and markers ok?}
   B -->|no| C[Fail CI]
   B -->|yes| D[Pass]
 ```
@@ -69,9 +66,6 @@ commit rules alone.
 
 ## Review
 
-Implementer: Grok 4.7
-Reviewer: Claude Opus 4.6
-
 - none yet
 
 Head: `0000000000000000000000000000000000000000`
@@ -86,8 +80,36 @@ class CheckPrBodyTests(unittest.TestCase):
     def test_good_body_is_clean(self) -> None:
         self.assertEqual(self.mod.check_body(good_body()), [])
 
-    def test_product_names_claude_cursor_codex_are_allowed(self) -> None:
-        self.assertEqual(self.mod.check_body(good_body(mention_products=True)), [])
+    def test_naming_an_ai_tool_fails(self) -> None:
+        for name in ("Claude", "Grok", "Cursor", "Codex", "GPT", "Gemini", "Composer"):
+            with self.subTest(name=name):
+                body = good_body().replace("- none yet\n", f"- none yet\n\nRan on {name}.\n")
+                errors = self.mod.check_body(body)
+                name_errors = [e for e in errors if e.startswith("AI tool or model name found:")]
+                self.assertEqual(len(name_errors), 1, errors)
+                self.assertIn(name, name_errors[0])
+                self.assertIn("Fix:", name_errors[0])
+
+    def test_ordinary_words_are_not_tool_names(self) -> None:
+        for phrase in (
+            "Hide the cursor while recording.",
+            "grok the notes",
+            "message composer",
+        ):
+            with self.subTest(phrase=phrase):
+                body = good_body().replace("- none yet\n", f"- none yet\n\n{phrase}\n")
+                self.assertEqual(self.mod.check_body(body), [], phrase)
+
+    def test_several_tool_names_are_one_error(self) -> None:
+        body = good_body().replace(
+            "- none yet\n",
+            "- none yet\n\nNotes mention Claude, Grok, and Cursor.\n",
+        )
+        errors = self.mod.check_body(body)
+        name_errors = [e for e in errors if e.startswith("AI tool or model name found:")]
+        self.assertEqual(len(name_errors), 1, errors)
+        for name in ("Claude", "Grok", "Cursor"):
+            self.assertIn(name, name_errors[0])
 
     def test_cursor_agent_pr_body_marker_is_reported(self) -> None:
         body = good_body() + "\n<!-- CURSOR_AGENT_PR_BODY_BEGIN -->\n"
@@ -116,41 +138,42 @@ class CheckPrBodyTests(unittest.TestCase):
         self.assertTrue(any("Generated with" in e for e in errors))
         self.assertIn("Fix:", "\n".join(errors))
 
-    def test_model_ids_are_reported_but_bare_product_names_are_not(self) -> None:
-        clean = good_body(mention_products=True)
-        self.assertEqual(self.mod.check_body(clean), [])
+    def test_model_ids_are_one_error(self) -> None:
         for model in (
             "claude-opus-4",
             "gpt-4o",
             "gemini-2.5-pro",
             "composer-1",
             "o3-mini",
+            "grok-4.7",
         ):
             with self.subTest(model=model):
-                body = clean.replace(
-                    "Hooks cover Claude, Cursor, and Codex as product names in adapters.",
-                    f"Ran on {model} for this change.",
-                )
+                body = good_body().replace("- none yet\n", f"- none yet\n\nRan on {model}.\n")
                 errors = self.mod.check_body(body)
-                self.assertTrue(any(model in e for e in errors), model)
-                self.assertIn("Fix:", "\n".join(errors))
+                name_errors = [e for e in errors if e.startswith("AI tool or model name found:")]
+                self.assertEqual(len(name_errors), 1, errors)
+                self.assertIn(model, name_errors[0])
+                self.assertIn("Fix:", name_errors[0])
 
     def test_cursor_asset_filenames_are_not_model_ids(self) -> None:
         body = good_body().replace(
             "- none yet\n",
             "- none yet\n\n![x](https://example.com/open-in-cursor-dark.png)\n",
         )
-        self.assertFalse(any("model id" in e for e in self.mod.check_body(body)))
+        self.assertEqual(self.mod.check_body(body), [])
 
-    def test_branch_like_cursor_token_is_not_a_model_id(self) -> None:
-        """F4: hyphenated cursor-... branch names must not trip model-id rules."""
-        body = good_body().replace(
-            "- none yet\n",
-            "- none yet\n\nBranch: cursor-pr-template-identity-3d92\n",
-        )
-        errors = self.mod.check_body(body)
-        self.assertEqual(errors, [])
-        self.assertFalse(any("model id" in e for e in errors))
+    def test_branch_like_cursor_token_is_not_a_tool_name(self) -> None:
+        """Hyphenated cursor-... tokens and cursor/ paths are branch names."""
+        for token in (
+            "cursor-pr-template-identity-3d92",
+            "cursor/pr-body-no-models-00a3",
+        ):
+            with self.subTest(token=token):
+                body = good_body().replace(
+                    "- none yet\n",
+                    f"- none yet\n\nBranch: {token}\n",
+                )
+                self.assertEqual(self.mod.check_body(body), [])
 
     def test_missing_heading_is_reported(self) -> None:
         body = good_body().replace("## Review\n", "## Notes\n")
@@ -208,17 +231,16 @@ class CheckPrBodyTests(unittest.TestCase):
     def test_required_headings_constant_matches_template_expectation(self) -> None:
         self.assertEqual(list(self.mod.REQUIRED_HEADINGS), HEADINGS)
 
-    def test_pending_reviewer_passes(self) -> None:
-        errors = self.mod.check_body(filled_body(reviewer="pending"), head=HEAD_SHA)
-        self.assertEqual(errors, [])
-
     def test_pull_request_template_passes_the_body_check(self) -> None:
         template = ROOT / ".github" / "pull_request_template.md"
         self.assertTrue(
             template.is_file(),
             "add .github/pull_request_template.md with the six headings",
         )
-        errors = self.mod.check_body(template.read_text(encoding="utf-8"))
+        text = template.read_text(encoding="utf-8")
+        self.assertNotIn("Implementer:", text)
+        self.assertNotIn("Reviewer:", text)
+        errors = self.mod.check_body(text)
         self.assertEqual(errors, [])
 
 
@@ -228,8 +250,8 @@ _BEGIN = "<!-- CURSOR_AGENT_PR_BODY_BEGIN -->"
 _END = "<!-- CURSOR_AGENT_PR_BODY_END -->"
 
 
-def filled_body(*, implementer: str = "Grok 4.7", reviewer: str = "Claude Opus 4.6") -> str:
-    """Body that satisfies the six-section rules, including the new lines."""
+def filled_body() -> str:
+    """Body that satisfies the six-section rules without naming a model."""
     return f"""## TL;DR
 
 After merge, local hooks and CI reject a PR that breaks the body rules.
@@ -263,9 +285,6 @@ The checks live in scripts. The hooks call those scripts.
   - `swift run --package-path capture-helper recall-capture list-sources` — needs macOS 14 and a microphone permission
 
 ## Review
-
-Implementer: {implementer}
-Reviewer: {reviewer}
 
 - none yet
 
@@ -343,37 +362,23 @@ class CheckPrBodyRuleTests(unittest.TestCase):
         errors = self.mod.check_body(body, head=HEAD_SHA)
         self.assertTrue(any("End-to-end" in e and "command" in e.lower() for e in errors), errors)
 
-    def test_review_without_model_names_fails(self) -> None:
-        body = filled_body().replace("Implementer: Grok 4.7\nReviewer: Claude Opus 4.6\n", "")
-        errors = self.mod.check_body(body, head=HEAD_SHA)
-        self.assertTrue(any("Implementer" in e for e in errors), errors)
-        self.assertTrue(any("Reviewer" in e for e in errors), errors)
-
-    def test_versioned_model_id_is_rejected(self) -> None:
-        body = filled_body(implementer="grok-4.7")
-        errors = self.mod.check_body(body, head=HEAD_SHA)
-        self.assertTrue(any("grok-4.7" in e for e in errors), errors)
-
-    def test_same_model_without_fresh_agent_fails(self) -> None:
-        body = filled_body(implementer="Grok 4.7", reviewer="Grok 4.7")
-        errors = self.mod.check_body(body, head=HEAD_SHA)
-        joined = "\n".join(errors).lower()
-        self.assertIn("fresh agent", joined)
-        self.assertTrue("unavailable" in joined or "same" in joined)
-
-    def test_same_model_fresh_agent_passes(self) -> None:
-        extra = (
-            "Claude, GPT 5.6, and Gemini 4 were unavailable because the quota was refused. "
-            "The reviewer was a fresh agent, not the implementing agent.\n"
-        )
-        body = filled_body(implementer="Grok 4.7", reviewer="grok 4.7").replace(
-            "- none yet\n",
-            extra + "- none yet\n",
-        )
+    def test_review_without_model_lines_passes(self) -> None:
+        body = filled_body()
+        self.assertNotIn("Implementer:", body)
+        self.assertNotIn("Reviewer:", body)
         self.assertEqual(self.mod.check_body(body, head=HEAD_SHA), [])
 
-    def test_different_models_pass_without_the_fresh_agent_sentence(self) -> None:
-        self.assertEqual(self.mod.check_body(filled_body(), head=HEAD_SHA), [])
+    def test_model_lines_in_review_fail_as_one_error(self) -> None:
+        body = filled_body().replace(
+            "- none yet\n",
+            "Implementer: Grok 4.7\nReviewer: Claude Opus 4.6\n\n- none yet\n",
+        )
+        errors = self.mod.check_body(body, head=HEAD_SHA)
+        name_errors = [e for e in errors if e.startswith("AI tool or model name found:")]
+        self.assertEqual(len(name_errors), 1, errors)
+        self.assertIn("Grok", name_errors[0])
+        self.assertIn("Claude", name_errors[0])
+        self.assertFalse(any("Implementer line" in e or "Reviewer line" in e for e in errors))
 
     def test_head_sha_must_equal_the_pr_head(self) -> None:
         errors = self.mod.check_body(filled_body(), head=OTHER_SHA)

@@ -3,6 +3,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::agent_launch::{apply_agent_launch_line, is_builtin_agent, AgentLaunchTable};
 use crate::session::ConsentMode;
 use crate::transcription::TranscriptionEngine;
 
@@ -17,6 +18,8 @@ pub struct RecallConfig {
     pub analysis: AnalysisConfig,
     pub transcription: TranscriptionConfig,
     pub live_transcription: LiveTranscriptionConfig,
+    /// Unknown `[analysis.<id>]` sections. Printed once per name at startup.
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -24,6 +27,7 @@ pub struct AnalysisConfig {
     pub default_agent: Option<String>,
     pub auto_analyze: Option<bool>,
     pub preset: Option<String>,
+    pub launches: AgentLaunchTable,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -61,7 +65,7 @@ impl RecallConfig {
         let mut section = String::new();
 
         for line in content.lines() {
-            let line = line.split('#').next().unwrap_or_default().trim();
+            let line = strip_comment(line).trim();
             if line.is_empty() {
                 continue;
             }
@@ -72,6 +76,7 @@ impl RecallConfig {
                     .trim_end_matches(']')
                     .trim()
                     .to_string();
+                note_unknown_analysis_section(&mut config, &section);
                 continue;
             }
 
@@ -80,6 +85,13 @@ impl RecallConfig {
             };
             let key = key.trim();
             let value = value.trim();
+
+            if let Some(id) = section.strip_prefix("analysis.") {
+                if let Some(slot) = config.analysis.launches.slot_mut(id) {
+                    apply_agent_launch_line(slot, id, key, value);
+                }
+                continue;
+            }
 
             match (section.as_str(), key) {
                 ("", "consent_default") => {
@@ -262,7 +274,33 @@ pub fn config_path() -> Option<PathBuf> {
         .map(|home| home.join(".config/recall/config.toml"))
 }
 
-fn parse_string(value: &str) -> Option<String> {
+/// `#` starts a comment only outside double quotes. A `"` inside quotes ends the token.
+fn strip_comment(line: &str) -> &str {
+    let mut in_quotes = false;
+    for (index, ch) in line.char_indices() {
+        match ch {
+            '"' => in_quotes = !in_quotes,
+            '#' if !in_quotes => return &line[..index],
+            _ => {}
+        }
+    }
+    line
+}
+
+fn note_unknown_analysis_section(config: &mut RecallConfig, section: &str) {
+    let Some(id) = section.strip_prefix("analysis.") else {
+        return;
+    };
+    if id.is_empty() || is_builtin_agent(id) {
+        return;
+    }
+    let warning = format!("[{section}] is not a built-in agent and was not registered");
+    if !config.warnings.contains(&warning) {
+        config.warnings.push(warning);
+    }
+}
+
+pub(crate) fn parse_string(value: &str) -> Option<String> {
     let value = value.trim();
     if value.starts_with('"') && value.ends_with('"') && value.len() >= 2 {
         Some(value[1..value.len() - 1].to_string())
@@ -526,5 +564,202 @@ mod tests {
         assert_eq!(config.transcription.engine, TranscriptionEngine::default());
         assert!(!config.transcription.engine_specified);
         assert_eq!(config.transcription.invalid_engine.as_deref(), Some("nemo"));
+    }
+
+    #[test]
+    fn bare_default_agent_has_no_launch_overrides() {
+        let config = RecallConfig::parse(
+            r#"
+            [analysis]
+            default_agent = "grok"
+            auto_analyze = true
+            preset = "general"
+            "#,
+        );
+        assert_eq!(config.analysis.default_agent.as_deref(), Some("grok"));
+        assert!(config.warnings.is_empty());
+        for id in ["grok", "cline", "codex", "claude", "opencode", "pi"] {
+            let launch = config.analysis.launches.get(id);
+            assert!(launch.command.is_none(), "{id}");
+            assert!(launch.args.is_empty(), "{id}");
+            assert!(launch.env.is_empty(), "{id}");
+            assert!(launch.error.is_none(), "{id}");
+        }
+    }
+
+    #[test]
+    fn quoted_hash_survives_and_a_comment_still_ends_the_line() {
+        let config = RecallConfig::parse(
+            r#"
+            editor = "code #1"
+            [analysis.opencode]
+            arg = "openai/gpt#high" # keep the hash
+            arg = "  hello world  "
+            arg = "   "
+            arg = ""
+            command = "first"
+            command = ""
+            command = "second"
+            env.AWS_REGION = "$AWS_REGION"
+            env.AWS_REGION = "${AWS_REGION}"
+            env.EMPTY = ""
+            env.PADDED = "  a  "
+            env.CLEAR = "first"
+            env.CLEAR = ""
+            "#,
+        );
+        assert_eq!(config.editor.as_deref(), Some("code #1"));
+        let launch = config.analysis.launches.get("opencode");
+        assert_eq!(launch.command.as_deref(), Some("second"));
+        assert_eq!(
+            launch.args,
+            vec!["openai/gpt#high".to_string(), "hello world".to_string(),]
+        );
+        assert_eq!(
+            launch.env,
+            vec![
+                ("AWS_REGION".to_string(), "${AWS_REGION}".to_string()),
+                ("EMPTY".to_string(), String::new()),
+                ("PADDED".to_string(), "  a  ".to_string()),
+                ("CLEAR".to_string(), String::new()),
+            ]
+        );
+        assert!(launch.error.is_none());
+    }
+
+    #[test]
+    fn arrays_and_inline_tables_are_refused() {
+        let config = RecallConfig::parse(
+            r#"
+            [analysis.claude]
+            arg = ["--model", "x"]
+            env = { AWS_REGION = "hunter2-do-not-leak" }
+            "#,
+        );
+        let launch = config.analysis.launches.get("claude");
+        let error = launch.error.expect("bracket form is refused");
+        assert!(error.contains("claude"), "{error}");
+        assert!(error.contains("one `arg` line per token"), "{error}");
+        assert!(
+            error.contains("one `env.<NAME>` line per variable"),
+            "{error}"
+        );
+        assert!(!error.contains("hunter2-do-not-leak"), "{error}");
+        assert!(!error.contains("--model"), "{error}");
+        assert!(launch.args.is_empty());
+        assert!(launch.env.is_empty());
+    }
+
+    #[test]
+    fn command_arrays_and_inline_tables_are_refused() {
+        let array = RecallConfig::parse(
+            r#"
+            [analysis.claude]
+            command = ["claude-bedrock"]
+            "#,
+        );
+        let array_launch = array.analysis.launches.get("claude");
+        assert!(array_launch.command.is_none());
+        let array_error = array_launch.error.expect("array command is refused");
+        assert!(
+            array_error.contains("array or inline table"),
+            "{array_error}"
+        );
+        assert!(
+            array_error.contains("one `command` string"),
+            "{array_error}"
+        );
+        assert!(!array_error.contains("claude-bedrock"), "{array_error}");
+
+        let table = RecallConfig::parse(
+            r#"
+            [analysis.claude]
+            command = { wrapper = "claude-bedrock" }
+            "#,
+        );
+        let table_launch = table.analysis.launches.get("claude");
+        assert!(table_launch.command.is_none());
+        let table_error = table_launch.error.expect("inline table command is refused");
+        assert!(
+            table_error.contains("array or inline table"),
+            "{table_error}"
+        );
+        assert!(!table_error.contains("claude-bedrock"), "{table_error}");
+    }
+
+    #[test]
+    fn quoted_bracket_token_is_one_argument() {
+        let config = RecallConfig::parse(
+            r#"
+            [analysis.grok]
+            arg = "[draft]"
+            command = "/Users/example/bin/my wrapper"
+            "#,
+        );
+        let launch = config.analysis.launches.get("grok");
+        assert_eq!(launch.args, vec!["[draft]".to_string()]);
+        assert_eq!(
+            launch.command.as_deref(),
+            Some("/Users/example/bin/my wrapper")
+        );
+        assert!(launch.error.is_none());
+    }
+
+    #[test]
+    fn unknown_analysis_section_warns_once_and_is_not_registered() {
+        let mut config = RecallConfig::parse(
+            r#"
+            [analysis.work]
+            arg = "--model"
+            arg = "sonnet"
+
+            [analysis.work]
+            command = "nope"
+
+            [analysis.other]
+            arg = "--yolo"
+
+            [analysis]
+            model = "sonnet"
+            env = { AWS_REGION = "x" }
+            default_agent = "grok"
+            "#,
+        );
+        assert_eq!(
+            config.warnings,
+            vec![
+                "[analysis.work] is not a built-in agent and was not registered".to_string(),
+                "[analysis.other] is not a built-in agent and was not registered".to_string(),
+            ]
+        );
+        assert!(config.analysis.launches.slot_mut("work").is_none());
+        assert!(config.analysis.launches.get("grok").args.is_empty());
+        assert!(config.analysis.launches.get("grok").error.is_none());
+        assert_eq!(config.analysis.default_agent.as_deref(), Some("grok"));
+    }
+
+    #[test]
+    fn launch_lines_apply_only_to_the_named_builtin() {
+        let config = RecallConfig::parse(
+            r#"
+            [analysis]
+            default_agent = "grok"
+
+            [analysis.claude]
+            arg = "--model"
+            arg = "sonnet"
+            env.AWS_REGION = "$AWS_REGION"
+            "#,
+        );
+        assert!(config.analysis.launches.get("grok").args.is_empty());
+        let claude = config.analysis.launches.get("claude");
+        assert_eq!(
+            claude.args,
+            vec!["--model".to_string(), "sonnet".to_string()]
+        );
+        assert_eq!(
+            claude.env,
+            vec![("AWS_REGION".to_string(), "$AWS_REGION".to_string())]
+        );
     }
 }

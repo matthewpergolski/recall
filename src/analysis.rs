@@ -1,11 +1,15 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::agent_launch::{
+    assemble_launch, command_from_prepared, missing_program_message, process_env_lookup,
+    program_is_available, AgentLaunchConfig, EnvFault, PreparedCommand, BUILTIN_AGENTS,
+};
 use crate::audio::{
     generation_is_current, lock_session_publish, read_capture_progress, session_folder_is_sticky,
 };
@@ -27,6 +31,9 @@ pub struct AnalyzeOptions {
     pub preset: String,
     pub dry_run: bool,
     pub generation: Option<u32>,
+    /// Flags, wrapper, and env from `[analysis.<id>]` for `agent`.
+    /// Empty when that section is absent. Ignored on a dry run.
+    pub launch: AgentLaunchConfig,
 }
 
 #[derive(Debug, Clone)]
@@ -103,11 +110,10 @@ struct AgentProfile {
 }
 
 /// Interactive CLI launch plan for post-call chat (not headless analyze).
-/// Follow-up PRs spawn from this profile; kept public ahead of those callers.
 ///
-/// `args` may still contain the literal `{prompt}` token. Spawn must call
-/// [`chat_argv`] so the briefing is substituted; do not pass `args` to
-/// `Command` unchanged.
+/// `args` may still contain the literal `{prompt}` token. Spawn calls
+/// [`prepare_chat_command`], which substitutes the briefing and applies
+/// configured launch lines. Do not pass `args` to `Command` unchanged.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatLaunchProfile {
     pub command: &'static str,
@@ -153,16 +159,20 @@ pub fn chat_launch_profile(agent: &str) -> Option<ChatLaunchProfile> {
 }
 
 /// Render `command` plus profile args with `{prompt}` substituted.
+/// This is the no-override path: no extra `arg` lines and no env bindings.
+/// Spawn sites use [`prepare_chat_command`], which also applies config.
+#[cfg(test)]
 pub fn chat_argv(profile: &ChatLaunchProfile, prompt: &str) -> Vec<String> {
-    let mut argv = Vec::with_capacity(1 + profile.args.len());
-    argv.push(profile.command.to_string());
-    for arg in profile.args {
-        match *arg {
-            "{prompt}" => argv.push(prompt.to_string()),
-            other => argv.push(other.to_string()),
-        }
-    }
-    argv
+    assemble_launch(
+        profile.command,
+        profile.command,
+        profile.args,
+        &AgentLaunchConfig::default(),
+        &[("{prompt}", prompt)],
+        &process_env_lookup,
+    )
+    .map(|prepared| prepared.argv())
+    .expect("built-in chat profile has no user launch lines")
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -285,6 +295,10 @@ pub fn analyze(options: &AnalyzeOptions) -> io::Result<AnalyzeResult> {
     let prompt_path = debug_dir.join("prompt.md");
     fs::write(&prompt_path, &prompt)?;
 
+    if let Some(error) = &options.launch.error {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, error.clone()));
+    }
+
     if options.dry_run {
         return Ok(AnalyzeResult {
             session_path,
@@ -310,7 +324,12 @@ pub fn analyze(options: &AnalyzeOptions) -> io::Result<AnalyzeResult> {
         )
     })?;
 
-    let output = run_agent(&profile, &prompt, &agent_transcript_path)?;
+    let output = run_agent(
+        &options.agent,
+        &options.launch,
+        &prompt,
+        &agent_transcript_path,
+    )?;
     let raw_output_path = debug_dir.join(profile.raw_output_file);
     fs::write(&raw_output_path, &output)?;
 
@@ -392,7 +411,71 @@ fn stale_analyze_result(session_path: &Path) -> AnalyzeResult {
 }
 
 pub fn known_agents() -> Vec<&'static str> {
-    vec!["grok", "cline", "codex", "claude", "opencode", "pi"]
+    BUILTIN_AGENTS.to_vec()
+}
+
+/// Chat command for `agent`, including configured tokens and expanded env.
+/// Fails before a process is started when config or env expansion fails.
+pub fn prepare_chat_command(
+    agent: &str,
+    launch: &AgentLaunchConfig,
+    prompt: &str,
+) -> Result<PreparedCommand, String> {
+    prepare_chat_command_with(agent, launch, prompt, &process_env_lookup)
+}
+
+fn prepare_chat_command_with(
+    agent: &str,
+    launch: &AgentLaunchConfig,
+    prompt: &str,
+    lookup: &dyn Fn(&str) -> Result<String, EnvFault>,
+) -> Result<PreparedCommand, String> {
+    let profile = chat_launch_profile(agent).ok_or_else(|| unknown_agent_message(agent))?;
+    assemble_launch(
+        agent,
+        profile.command,
+        profile.args,
+        launch,
+        &[("{prompt}", prompt)],
+        lookup,
+    )
+}
+
+/// Analysis command for `agent`. `{prompt}` and `{transcript}` are substituted
+/// only in the built-in profile arguments.
+pub fn prepare_analysis_command(
+    agent: &str,
+    launch: &AgentLaunchConfig,
+    prompt: &str,
+    transcript_path: &Path,
+) -> Result<PreparedCommand, String> {
+    prepare_analysis_command_with(agent, launch, prompt, transcript_path, &process_env_lookup)
+}
+
+fn prepare_analysis_command_with(
+    agent: &str,
+    launch: &AgentLaunchConfig,
+    prompt: &str,
+    transcript_path: &Path,
+    lookup: &dyn Fn(&str) -> Result<String, EnvFault>,
+) -> Result<PreparedCommand, String> {
+    let profile = agent_profile(agent).ok_or_else(|| unknown_agent_message(agent))?;
+    let transcript = transcript_path.to_string_lossy();
+    assemble_launch(
+        agent,
+        profile.command,
+        profile.args,
+        launch,
+        &[("{prompt}", prompt), ("{transcript}", transcript.as_ref())],
+        lookup,
+    )
+}
+
+fn unknown_agent_message(agent: &str) -> String {
+    format!(
+        "Unknown agent '{agent}'. Use {}.",
+        known_agents().join(", ")
+    )
 }
 
 fn resolve_session_path(options: &AnalyzeOptions) -> io::Result<PathBuf> {
@@ -460,23 +543,38 @@ fn agent_profile(agent: &str) -> Option<AgentProfile> {
     }
 }
 
-fn run_agent(profile: &AgentProfile, prompt: &str, transcript_path: &Path) -> io::Result<String> {
-    let mut command = Command::new(profile.command);
-    for arg in profile.args {
-        match *arg {
-            "{prompt}" => {
-                command.arg(prompt);
-            }
-            "{transcript}" => {
-                command.arg(transcript_path);
-            }
-            other => {
-                command.arg(other);
-            }
-        }
-    }
+fn run_agent(
+    agent: &str,
+    launch: &AgentLaunchConfig,
+    prompt: &str,
+    transcript_path: &Path,
+) -> io::Result<String> {
+    let prepared = prepare_analysis_command(agent, launch, prompt, transcript_path)
+        .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
+    capture_agent_output(&prepared)
+}
 
-    let output = command
+#[cfg(test)]
+fn run_agent_with_lookup(
+    agent: &str,
+    launch: &AgentLaunchConfig,
+    prompt: &str,
+    transcript_path: &Path,
+    lookup: &dyn Fn(&str) -> Result<String, EnvFault>,
+) -> io::Result<String> {
+    let prepared = prepare_analysis_command_with(agent, launch, prompt, transcript_path, lookup)
+        .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
+    capture_agent_output(&prepared)
+}
+
+fn capture_agent_output(prepared: &PreparedCommand) -> io::Result<String> {
+    if !program_is_available(&prepared.program) {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            missing_program_message(&prepared.program),
+        ));
+    }
+    let output = command_from_prepared(prepared)
         .stdin(Stdio::null())
         .stderr(Stdio::piped())
         .stdout(Stdio::piped())
@@ -486,7 +584,7 @@ fn run_agent(profile: &AgentProfile, prompt: &str, transcript_path: &Path) -> io
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(io::Error::other(format!(
             "{} exited with status {}: {}",
-            profile.command,
+            prepared.program,
             output.status,
             stderr.trim()
         )));
@@ -1459,6 +1557,365 @@ mod tests {
         );
     }
 
+    fn argv_of(agent: &str, launch: &super::AgentLaunchConfig, analysis: bool) -> Vec<String> {
+        let prepared = if analysis {
+            super::prepare_analysis_command(
+                agent,
+                launch,
+                "PROMPT",
+                std::path::Path::new("TRANSCRIPT"),
+            )
+        } else {
+            super::prepare_chat_command(agent, launch, "PROMPT")
+        };
+        prepared.unwrap().argv()
+    }
+
+    #[test]
+    fn bare_launch_matches_today_analysis_and_chat_argv() {
+        let launch = super::AgentLaunchConfig::default();
+        let analysis = [
+            (
+                "grok",
+                vec!["grok", "-p", "PROMPT", "--output-format", "json"],
+            ),
+            ("cline", vec!["cline", "--json", "PROMPT"]),
+            ("codex", vec!["codex", "exec", "--json", "PROMPT"]),
+            (
+                "claude",
+                vec![
+                    "claude",
+                    "--bare",
+                    "-p",
+                    "PROMPT",
+                    "--output-format",
+                    "json",
+                ],
+            ),
+            (
+                "opencode",
+                vec![
+                    "opencode",
+                    "run",
+                    "--format",
+                    "json",
+                    "--pure",
+                    "--title",
+                    "Recall analysis",
+                    "--file",
+                    "TRANSCRIPT",
+                    "PROMPT",
+                ],
+            ),
+            ("pi", vec!["pi", "--mode", "json", "--no-session", "PROMPT"]),
+        ];
+        let chat = [
+            ("grok", vec!["grok", "--prompt", "PROMPT"]),
+            ("cline", vec!["cline"]),
+            ("codex", vec!["codex", "PROMPT"]),
+            ("claude", vec!["claude", "PROMPT"]),
+            ("opencode", vec!["opencode"]),
+            ("pi", vec!["pi", "PROMPT"]),
+        ];
+        assert_eq!(analysis.len(), known_agents().len());
+        assert_eq!(chat.len(), known_agents().len());
+        for (agent, want) in analysis {
+            let argv = argv_of(agent, &launch, true);
+            assert_eq!(
+                argv,
+                want.iter().map(|s| (*s).to_string()).collect::<Vec<_>>()
+            );
+            assert!(argv.iter().all(|arg| arg != "--model"), "{argv:?}");
+        }
+        for (agent, want) in chat {
+            let argv = argv_of(agent, &launch, false);
+            assert_eq!(
+                argv,
+                want.iter().map(|s| (*s).to_string()).collect::<Vec<_>>()
+            );
+            assert!(launch.env.is_empty());
+        }
+    }
+
+    #[test]
+    fn user_args_splice_into_analysis_and_stay_off_chat_flags() {
+        let launch = super::AgentLaunchConfig {
+            args: vec!["--model".to_string(), "sonnet".to_string()],
+            ..super::AgentLaunchConfig::default()
+        };
+        let analysis = [
+            (
+                "grok",
+                vec![
+                    "grok",
+                    "--model",
+                    "sonnet",
+                    "-p",
+                    "PROMPT",
+                    "--output-format",
+                    "json",
+                ],
+            ),
+            (
+                "cline",
+                vec!["cline", "--model", "sonnet", "--json", "PROMPT"],
+            ),
+            (
+                "codex",
+                vec!["codex", "exec", "--model", "sonnet", "--json", "PROMPT"],
+            ),
+            (
+                "claude",
+                vec![
+                    "claude",
+                    "--model",
+                    "sonnet",
+                    "--bare",
+                    "-p",
+                    "PROMPT",
+                    "--output-format",
+                    "json",
+                ],
+            ),
+            (
+                "opencode",
+                vec![
+                    "opencode",
+                    "run",
+                    "--model",
+                    "sonnet",
+                    "--format",
+                    "json",
+                    "--pure",
+                    "--title",
+                    "Recall analysis",
+                    "--file",
+                    "TRANSCRIPT",
+                    "PROMPT",
+                ],
+            ),
+            (
+                "pi",
+                vec![
+                    "pi",
+                    "--model",
+                    "sonnet",
+                    "--mode",
+                    "json",
+                    "--no-session",
+                    "PROMPT",
+                ],
+            ),
+        ];
+        let chat_banned = [
+            "--output-format",
+            "--json",
+            "--bare",
+            "--mode",
+            "--no-session",
+            "--format",
+            "--pure",
+            "exec",
+            "run",
+        ];
+        for (agent, want) in analysis {
+            let argv = argv_of(agent, &launch, true);
+            assert_eq!(
+                argv,
+                want.iter().map(|s| (*s).to_string()).collect::<Vec<_>>(),
+                "{agent}"
+            );
+            let chat = argv_of(agent, &launch, false);
+            assert_eq!(chat[1], "--model");
+            assert_eq!(chat[2], "sonnet");
+            for banned in chat_banned {
+                assert!(
+                    !chat.iter().any(|arg| arg == banned),
+                    "{agent} chat gained {banned}: {chat:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn command_replaces_program_and_keeps_builtin_arguments() {
+        let launch = super::AgentLaunchConfig {
+            command: Some("claude-bedrock".to_string()),
+            args: vec!["--model".to_string(), "sonnet".to_string()],
+            ..super::AgentLaunchConfig::default()
+        };
+        let analysis = argv_of("claude", &launch, true);
+        assert_eq!(
+            analysis,
+            [
+                "claude-bedrock",
+                "--model",
+                "sonnet",
+                "--bare",
+                "-p",
+                "PROMPT",
+                "--output-format",
+                "json",
+            ]
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+        );
+        let chat = argv_of("claude", &launch, false);
+        assert_eq!(
+            chat,
+            ["claude-bedrock", "--model", "sonnet", "PROMPT"]
+                .into_iter()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        );
+        assert!(!chat
+            .iter()
+            .any(|arg| arg == "--output-format" || arg == "--bare"));
+    }
+
+    #[test]
+    fn parsed_hash_arg_lands_at_the_splice_point() {
+        let config = crate::config::RecallConfig::parse(
+            r#"
+            [analysis]
+            default_agent = "grok"
+
+            [analysis.opencode]
+            command = "opencode-wrapper"
+            arg = "--model"
+            arg = "openai/gpt#high"
+            "#,
+        );
+        let launch = config.analysis.launches.get("opencode");
+        let analysis = argv_of("opencode", &launch, true);
+        assert_eq!(analysis[0], "opencode-wrapper");
+        assert_eq!(analysis[1], "run");
+        assert_eq!(analysis[2], "--model");
+        assert_eq!(analysis[3], "openai/gpt#high");
+        assert!(analysis.iter().any(|arg| arg == "--format"));
+        let chat = argv_of("opencode", &launch, false);
+        assert_eq!(
+            chat,
+            vec![
+                "opencode-wrapper".to_string(),
+                "--model".to_string(),
+                "openai/gpt#high".to_string(),
+            ]
+        );
+        assert!(argv_of("grok", &config.analysis.launches.get("grok"), true)
+            .iter()
+            .all(|arg| arg != "--model"));
+    }
+
+    #[test]
+    fn unset_env_fails_before_spawn_without_printing_a_value() {
+        let launch = super::AgentLaunchConfig {
+            command: Some("/no/such/recall-launch-binary".into()),
+            env: vec![
+                ("OTHER".into(), "$PLANTED_SECRET_VALUE".into()),
+                ("AWS_REGION".into(), "${AWS_REGION}".into()),
+            ],
+            ..super::AgentLaunchConfig::default()
+        };
+        let error = super::run_agent_with_lookup(
+            "claude",
+            &launch,
+            "PROMPT",
+            std::path::Path::new("TRANSCRIPT"),
+            &|name| {
+                if name == "PLANTED_SECRET_VALUE" {
+                    Ok("hunter2-do-not-leak".to_string())
+                } else {
+                    Err(super::EnvFault::Unset)
+                }
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        let text = error.to_string();
+        assert!(text.contains("claude"), "{text}");
+        assert!(text.contains("AWS_REGION"), "{text}");
+        assert!(!text.contains("hunter2-do-not-leak"), "{text}");
+        assert!(!text.contains("recall-launch-binary"), "{text}");
+    }
+
+    #[test]
+    fn dry_run_does_not_expand_env() {
+        let session_dir = session_with_transcript(
+            "dry-env",
+            "# Sync\n\n- [00:01.000 - 00:02.000] **mic:** Hello there everyone.\n",
+        );
+        let launch = super::AgentLaunchConfig {
+            env: vec![(
+                "AWS_REGION".to_string(),
+                "$AWS_REGION_UNSET_FOR_DRY_RUN".to_string(),
+            )],
+            ..super::AgentLaunchConfig::default()
+        };
+        let result = super::analyze(&super::AnalyzeOptions {
+            target: super::AnalyzeTarget::Session(session_dir.clone()),
+            storage_dir: None,
+            agent: "claude".to_string(),
+            preset: "general".to_string(),
+            dry_run: true,
+            generation: None,
+            launch,
+        })
+        .unwrap();
+        assert!(result.dry_run);
+        assert!(result.raw_output_path.is_none());
+        let _ = fs::remove_dir_all(session_dir);
+    }
+
+    #[test]
+    fn dry_run_refuses_a_command_array() {
+        let session_dir = session_with_transcript(
+            "dry-command-array",
+            "# Sync\n\n- [00:01.000 - 00:02.000] **mic:** Hello there everyone.\n",
+        );
+        let config = crate::config::RecallConfig::parse(
+            r#"
+            [analysis.claude]
+            command = ["claude-bedrock"]
+            "#,
+        );
+        let error = super::analyze(&super::AnalyzeOptions {
+            target: super::AnalyzeTarget::Session(session_dir.clone()),
+            storage_dir: None,
+            agent: "claude".to_string(),
+            preset: "general".to_string(),
+            dry_run: true,
+            generation: None,
+            launch: config.analysis.launches.get("claude"),
+        })
+        .unwrap_err();
+        let text = error.to_string();
+        assert!(text.contains("array or inline table"), "{text}");
+        assert!(!text.contains("claude-bedrock"), "{text}");
+        assert!(!text.contains("os error"), "{text}");
+        let _ = fs::remove_dir_all(session_dir);
+    }
+
+    #[test]
+    fn missing_wrapper_is_named_before_spawn() {
+        let launch = super::AgentLaunchConfig {
+            command: Some("/no/such/recall-missing-wrapper".to_string()),
+            ..super::AgentLaunchConfig::default()
+        };
+        let error = super::run_agent(
+            "claude",
+            &launch,
+            "PROMPT",
+            std::path::Path::new("TRANSCRIPT"),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        let text = error.to_string();
+        assert!(text.contains("/no/such/recall-missing-wrapper"), "{text}");
+        assert!(!text.contains("os error"), "{text}");
+    }
+
     #[test]
     fn extracts_direct_agent_json() {
         let value = extract_agent_result_json(
@@ -1796,6 +2253,7 @@ mod tests {
             preset: "general".to_string(),
             dry_run: true,
             generation: None,
+            launch: super::AgentLaunchConfig::default(),
         })
         .unwrap();
         let prompt = fs::read_to_string(&result.prompt_path).unwrap();
@@ -1879,6 +2337,7 @@ mod tests {
             preset: "general".to_string(),
             dry_run: true,
             generation: None,
+            launch: super::AgentLaunchConfig::default(),
         })
         .unwrap();
         let written = fs::read_to_string(&result.prompt_path).unwrap();

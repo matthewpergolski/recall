@@ -18,8 +18,19 @@ ROOT = Path(__file__).resolve().parents[1]
 INSTALL = ROOT / "scripts" / "install.sh"
 
 
+def _without_inherited_git_config(env: dict[str, str]) -> dict[str, str]:
+    """Drop git config overrides so a fixture HOME/.gitconfig is the one git reads."""
+    return {
+        key: value
+        for key, value in env.items()
+        if key not in {"GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_COUNT"}
+        and not key.startswith("GIT_CONFIG_KEY_")
+        and not key.startswith("GIT_CONFIG_VALUE_")
+    }
+
+
 def run_install(*args: str, env: dict[str, str] | None = None, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
-    merged = os.environ.copy()
+    merged = _without_inherited_git_config(os.environ.copy())
     if env:
         merged.update(env)
     return subprocess.run(
@@ -64,9 +75,14 @@ def run_install_with_controlling_tty(
             os.dup2(stderr_w, 2)
             os.close(stdout_w)
             os.close(stderr_w)
-            # Leave ``slave`` open so /dev/tty resolves to this pty.
+            # Bash closes fds above 2. On this macOS, closing the last pty
+            # slave fd drops the controlling terminal, so /dev/tty then fails.
+            # Keep the slave on fd 3, which bash leaves open.
+            os.dup2(slave, 3)
+            if slave != 3:
+                os.close(slave)
             os.chdir(str(cwd))
-            merged = os.environ.copy()
+            merged = _without_inherited_git_config(os.environ.copy())
             merged.update(env)
             os.execve("/bin/bash", ["bash", str(INSTALL), *args], merged)
         except Exception:
@@ -340,7 +356,7 @@ class InstallShTests(unittest.TestCase):
         recall.write_text(f"#!/bin/sh\necho recall-stub\n# {head}\n", encoding="utf-8")
         recall.chmod(0o755)
         env = dict(self.env)
-        env["PATH"] = f"{cargo_bin}:{env.get('PATH', '/usr/bin')}"
+        env["PATH"] = f"{cargo_bin}:{env.get('PATH', '/usr/bin:/bin')}"
         env["CARGO_HOME"] = str(self.home / ".cargo")
         result = run_install("--plan", "--repo", str(checkout), env=env)
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
