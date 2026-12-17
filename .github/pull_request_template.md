@@ -37,11 +37,7 @@ Replace this summary. Say what you left alone.
 
 ## Review
 
-Implementer: Grok 4.7
-Reviewer: Claude Opus 4.6
-
-<!-- Use a bare name such as Grok 4.7. Do not use a hyphenated model id.
-If the reviewer is the same model, name the other models you tried, say why each was unavailable, and write that this was a fresh agent, not the implementing agent. -->
+<!-- Record findings here. Do not name an AI tool or model. -->
 
 - none yet
 

@@ -9,7 +9,9 @@ Fails when a commit has a Co-Authored-By, Reviewed-by, Assisted-by, Claude,
 Cursor, Cursor Agent, Generated-by, or Made-with trailer, a "Generated with"
 marker, or an AI model name/id in the author, committer, or message.
 Signed-off-by must use the neutral identity when present. Hyphenated
-branch-like `cursor-...` tokens are not treated as model ids.
+branch-like `cursor-...` tokens and `cursor/` paths are not tool names
+or model ids. `ai_tool_or_model_hits` is the shared denylist the PR
+body check uses.
 
   python3 scripts/check_identity.py --commit-msg FILE
 
@@ -86,6 +88,17 @@ _AI_VALUE = re.compile(
     r"Cursor(?: Agent)?|cursoragent|Aider|Devin|Composer|Grok"
     r")\b"
 )
+# Standalone tool and model names for pull request bodies. A "-" or "/"
+# after the capitalized product spelling is a branch token, not a name.
+# Composer, Grok, and Cursor match only in that spelling so ordinary
+# words ("cursor", "composer") stay allowed. Versioned ids stay on _MODEL_ID.
+_AI_TOOL_NAME = re.compile(
+    r"(?i)(?<![\w-])(?:"
+    r"Claude|Anthropic|ChatGPT|OpenAI|Gemini|Copilot|Codex|"
+    r"cursoragent|Aider|Devin|(?-i:Composer|Grok)|GPT|Llama|Mistral|"
+    r"(?-i:Cursor)(?![\w/-])(?: Agent)?"
+    r")(?![\w-])"
+)
 # Signed-off-by may exist only with the neutral identity.
 _SIGNED_OFF = re.compile(
     r"^Signed-off-by:\s*(.+?)\s*$",
@@ -93,9 +106,8 @@ _SIGNED_OFF = re.compile(
 )
 _TRAILER_VALUE = re.compile(r"^(.+?)\s*<([^>]+)>\s*$")
 
-# Versioned / dotted model ids (same family as check_pr_body.py).
-# No bare cursor-... alternative: branch names like cursor-pr-template-...
-# must not false-positive as model ids.
+# Versioned / dotted model ids. No bare cursor-... alternative: branch
+# names like cursor-pr-template-... must not false-positive as model ids.
 _MODEL_ID = re.compile(
     r"(?i)\b(?:"
     r"gpt-[\w.\-]+|"
@@ -152,6 +164,20 @@ def _parse_trailer_value(value: str) -> tuple[str, str] | None:
 
 def _model_hits(text: str) -> list[str]:
     return sorted({m.group(0) for m in _MODEL_ID.finditer(text)})
+
+
+def ai_tool_or_model_hits(text: str) -> list[str]:
+    """Distinct AI tool names, model names, and versioned model ids in text.
+
+    A hyphenated token such as `cursor-...`, or a `cursor/` path, is not a
+    name. The first spelling of each case-insensitive hit is kept.
+    """
+    found: dict[str, str] = {}
+    for pattern in (_AI_TOOL_NAME, _MODEL_ID):
+        for match in pattern.finditer(text):
+            raw = match.group(0)
+            found.setdefault(raw.casefold(), raw)
+    return [found[key] for key in sorted(found)]
 
 
 def check_commit(

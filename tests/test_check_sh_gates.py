@@ -64,9 +64,6 @@ GOOD_PR_BODY = textwrap.dedent(
 
     ## Review
 
-    Implementer: Grok 4.7
-    Reviewer: Claude Opus 4.6
-
     - none
 
     Head: `{head}`

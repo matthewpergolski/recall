@@ -365,6 +365,17 @@ class CheckIdentityTests(unittest.TestCase):
             self.assertEqual(result.returncode, 1, result.stderr)
             self.assertIn("co-authored-by", result.stderr.lower())
 
+    def test_ai_tool_or_model_hits_skips_branch_tokens(self) -> None:
+        hits = self.mod.ai_tool_or_model_hits(
+            "branch cursor-pr-template-identity-3d92 and cursor/pr-body-no-models-00a3 "
+            "plus open-in-cursor-dark.png"
+        )
+        self.assertEqual(hits, [])
+
+    def test_ai_tool_or_model_hits_names_and_ids(self) -> None:
+        hits = [hit.casefold() for hit in self.mod.ai_tool_or_model_hits("Used Claude, Grok, and claude-opus-4.")]
+        self.assertEqual(hits, ["claude", "claude-opus-4", "grok"])
+
     def test_branch_like_cursor_token_is_not_a_model_id(self) -> None:
         """F4: hyphenated cursor-... branch names must not trip model-id rules."""
         import tempfile
