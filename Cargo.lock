@@ -1107,7 +1107,7 @@ dependencies = [
 
 [[package]]
 name = "recall"
-version = "0.7.12"
+version = "0.7.14"
 dependencies = [
  "crossterm",
  "jiff",

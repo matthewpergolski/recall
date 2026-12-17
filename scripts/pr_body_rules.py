@@ -8,6 +8,8 @@ from __future__ import annotations
 import json
 import re
 
+from check_identity import ai_tool_or_model_hits
+
 REQUIRED_HEADINGS = [
     "TL;DR",
     "How it works",
@@ -21,21 +23,6 @@ REQUIRED_HEADINGS = [
 _HEADING = re.compile(r"^##\s+(.+?)\s*$", re.M)
 _MERMAID = re.compile(r"^```mermaid\s*$", re.M | re.I)
 
-# Versioned / dotted model ids. Bare names such as "Grok 4.7" are not ids.
-# No bare cursor-... alternative: branch names must not match.
-_MODEL_ID = re.compile(
-    r"(?i)\b(?:"
-    r"gpt-[\w.\-]+|"
-    r"o[1-9](?:-[\w.\-]+)+|"
-    r"claude-[\w.\-]+|"
-    r"gemini-[\w.\-]+|"
-    r"composer-[\w.\-]+|"
-    r"grok-[\w.\-]+|"
-    r"llama-[\w.\-]+|"
-    r"mistral-[\w.\-]+|"
-    r"codex-[\w.\-]+"
-    r")\b"
-)
 _ASSET_SUFFIX = re.compile(
     r"\.(?:png|jpe?g|gif|webp|svg|ico|js|css|map|md|txt)$",
     re.I,
@@ -138,21 +125,25 @@ def _marker_errors(text: str) -> list[str]:
             '"Generated with" attribution found. '
             'Fix: remove "Generated with ..." lines from the PR body.'
         )
-    models = sorted(
-        {m.group(0) for m in _MODEL_ID.finditer(text) if not _ASSET_SUFFIX.search(m.group(0))}
-    )
-    for model in models:
-        errors.append(
-            f"model id {model!r} found. "
-            "Fix: use a bare name such as Grok 4.7. "
-            "A versioned id such as grok-4.7 is not allowed. "
-            "Product names (Claude, Cursor, Codex) are fine."
-        )
+    errors.extend(_ai_name_errors(text))
     if not _MERMAID.search(text):
         errors.append(
             "missing ```mermaid fence. Fix: add a ```mermaid code fence (under How it works)."
         )
     return errors
+
+
+def _ai_name_errors(text: str) -> list[str]:
+    """One finding for every AI tool or model name in the body."""
+    hits = [hit for hit in ai_tool_or_model_hits(text) if not _ASSET_SUFFIX.search(hit)]
+    if not hits:
+        return []
+    shown = ", ".join(hits)
+    return [
+        "AI tool or model name found: "
+        f"{shown}. "
+        "Fix: remove AI tool and model names from the PR body."
+    ]
 
 
 def _heading_errors(text: str) -> list[str]:

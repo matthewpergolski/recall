@@ -39,6 +39,9 @@ pub struct MicRecorder {
     stop_file: PathBuf,
     mute_file: PathBuf,
     receiver: Receiver<MicEvent>,
+    /// Test harnesses are `sleep` children. Stop them immediately.
+    #[cfg(test)]
+    fast_stop: bool,
 }
 
 pub fn mute_mic_path(session_dir: &Path) -> PathBuf {
@@ -110,7 +113,41 @@ impl MicRecorder {
             stop_file,
             mute_file,
             receiver,
+            #[cfg(test)]
+            fast_stop: false,
         })
+    }
+
+    /// A live child and a channel, so tests can push events without the Swift helper.
+    #[cfg(test)]
+    pub(crate) fn harness() -> (Self, std::sync::mpsc::Sender<MicEvent>) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let child = Command::new("sleep")
+            .arg("120")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("sleep for mic harness");
+        let (sender, receiver) = mpsc::channel();
+        let stop_file =
+            std::env::temp_dir().join(format!("recall-mic-harness-{}-{id}", std::process::id()));
+        let mute_file = std::env::temp_dir().join(format!(
+            "recall-mic-harness-mute-{}-{id}",
+            std::process::id()
+        ));
+        (
+            Self {
+                child,
+                stop_file,
+                mute_file,
+                receiver,
+                fast_stop: true,
+            },
+            sender,
+        )
     }
 
     pub fn respawn(
@@ -174,6 +211,15 @@ impl MicRecorder {
     }
 
     fn stop_child(&mut self) -> io::Result<()> {
+        #[cfg(test)]
+        if self.fast_stop {
+            if self.child.try_wait()?.is_none() {
+                self.child.kill()?;
+                let _ = self.child.wait();
+            }
+            return Ok(());
+        }
+
         if self.child.try_wait()?.is_some() {
             return Ok(());
         }
