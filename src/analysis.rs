@@ -281,7 +281,10 @@ pub fn analyze(options: &AnalyzeOptions) -> io::Result<AnalyzeResult> {
 
     // Every agent works from this copy: the transcript without the lines
     // left out for having no speech under them. The prompt quotes it and names
-    // its path, and a profile that attaches a file attaches this one.
+    // its path. `{transcript}`, when a profile argument is that token, is this
+    // file. OpenCode's profile does not use the token: the prompt already
+    // holds the text, and OpenCode 1.x would read the prompt as another
+    // `--file` path.
     let agent_transcript_path = debug_dir.join("transcript-for-agent.md");
     fs::write(
         &agent_transcript_path,
@@ -517,8 +520,6 @@ fn agent_profile(agent: &str) -> Option<AgentProfile> {
                 "--pure",
                 "--title",
                 "Recall analysis",
-                "--file",
-                "{transcript}",
                 "{prompt}",
             ],
             raw_output_file: "agent-raw-output.jsonl",
@@ -1576,8 +1577,6 @@ mod tests {
                     "--pure",
                     "--title",
                     "Recall analysis",
-                    "--file",
-                    "TRANSCRIPT",
                     "PROMPT",
                 ],
             ),
@@ -1609,6 +1608,42 @@ mod tests {
             );
             assert!(launch.env.is_empty());
         }
+    }
+
+    /// OpenCode 1.x treats `--file` as a yargs array, so a following prompt
+    /// is read as another path (`Error: File not found: <prompt>`). The
+    /// transcript is already inlined in `{prompt}`.
+    #[test]
+    fn opencode_analysis_does_not_pass_file_before_the_prompt() {
+        let launch = super::AgentLaunchConfig::default();
+        let argv = argv_of("opencode", &launch, true);
+        let prompt_at = argv.iter().position(|arg| arg == "PROMPT").expect("prompt");
+        assert!(
+            !argv[..prompt_at].iter().any(|arg| arg == "--file"),
+            "opencode still passes --file before the prompt: {argv:?}"
+        );
+        assert!(
+            !argv
+                .iter()
+                .any(|arg| arg == "--file" || arg == "TRANSCRIPT"),
+            "opencode analysis argv must not attach the transcript path: {argv:?}"
+        );
+        assert_eq!(
+            argv,
+            [
+                "opencode",
+                "run",
+                "--format",
+                "json",
+                "--pure",
+                "--title",
+                "Recall analysis",
+                "PROMPT",
+            ]
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+        );
     }
 
     #[test]
@@ -1663,8 +1698,6 @@ mod tests {
                     "--pure",
                     "--title",
                     "Recall analysis",
-                    "--file",
-                    "TRANSCRIPT",
                     "PROMPT",
                 ],
             ),
@@ -2217,9 +2250,8 @@ mod tests {
         assert!(prompt.contains("can hold lines nobody said"));
         assert!(prompt.contains("Testing one, two, three."));
 
-        // A dry run goes as far as the files an agent would be given. Neither
-        // the prompt nor the file a profile can attach holds the list, and the
-        // prompt names the filtered copy, not the transcript itself.
+        // A dry run writes the prompt and the filtered copy. Neither holds
+        // the left-out list. The prompt names the filtered copy.
         let result = super::analyze(&super::AnalyzeOptions {
             target: super::AnalyzeTarget::Session(session_dir.clone()),
             storage_dir: None,
@@ -2231,8 +2263,8 @@ mod tests {
         })
         .unwrap();
         let prompt = fs::read_to_string(&result.prompt_path).unwrap();
-        let attached = result.prompt_path.with_file_name("transcript-for-agent.md");
-        let for_agent = fs::read_to_string(&attached).unwrap();
+        let filtered = result.prompt_path.with_file_name("transcript-for-agent.md");
+        let for_agent = fs::read_to_string(&filtered).unwrap();
         for text in [&prompt, &for_agent] {
             // By its time: the prompt's own warning quotes "ding, ding" as an example.
             assert!(!text.contains("00:15.759"), "{text}");

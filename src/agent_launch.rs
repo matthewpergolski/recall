@@ -530,6 +530,35 @@ mod tests {
     }
 
     #[test]
+    fn transcript_token_is_substituted_in_profile_args_only() {
+        let empty = HashMap::new();
+        let lookup = lookup_map(&empty);
+        let launch = AgentLaunchConfig {
+            args: vec!["{transcript}".into()],
+            ..AgentLaunchConfig::default()
+        };
+        let prepared = assemble_launch(
+            "opencode",
+            "opencode",
+            &["run", "{transcript}", "{prompt}"],
+            &launch,
+            &[("{prompt}", "PROMPT"), ("{transcript}", "TRANSCRIPT.md")],
+            &lookup,
+        )
+        .unwrap();
+        assert_eq!(
+            prepared.argv(),
+            vec![
+                "opencode".to_string(),
+                "run".to_string(),
+                "{transcript}".to_string(),
+                "TRANSCRIPT.md".to_string(),
+                "PROMPT".to_string(),
+            ]
+        );
+    }
+
+    #[test]
     fn prompt_text_that_matches_a_subcommand_does_not_move_the_splice() {
         let empty = HashMap::new();
         let lookup = lookup_map(&empty);

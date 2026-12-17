@@ -49,7 +49,7 @@ Built-in analysis agents live in `known_agents` and `agent_profile` in `src/anal
 | `cline` | `cline --json <prompt>` | `cline` |
 | `codex` | `codex exec --json <prompt>` | `codex` |
 | `claude` | `claude --bare -p <prompt> --output-format json` | `claude` |
-| `opencode` | `opencode run --format json --pure --title Recall analysis --file <transcript> <prompt>` | `opencode` |
+| `opencode` | `opencode run --format json --pure --title Recall analysis <prompt>` | `opencode` |
 | `pi` | `pi --mode json --no-session <prompt>` | `pi` |
 
 `recall agents doctor` only checks that the binary name exists on `PATH` (`binary_exists` in `src/main.rs`). Analysis runs the child with null stdin and captured stdout. It never gives the child the TUI's terminal.
