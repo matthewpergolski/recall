@@ -168,13 +168,29 @@ swift run --package-path capture-helper recall-capture record-audio-tap --sessio
 
 The installed `~/.cargo/bin/recall` is a separate binary. Source edits are verified with `cargo test` / `cargo run`; install only when the user wants their shell `recall` command refreshed.
 
+## Branches and releases
+
+- `main` is what users get. `scripts/install.sh` clones it, and `recall update` installs `origin/main`. It changes only when Matthew says yes to a batch.
+- `dev` holds finished work that waits for that yes. Start a branch from `origin/dev` and point its pull request at `dev`.
+- A pull request may be merged into `dev` when its checks are green and somebody who did not write it has reviewed it.
+- All the work on `dev` since the last release is one batch. A batch has one version number, one step above `main`.
+- A release moves `main` forward to `dev`. Do not squash and do not use a pull request (GitHub only squashes here), so that both branches keep the same history. After Matthew's yes, and when the checks on `dev` are green, run this in a clean checkout:
+
+```sh
+git fetch origin
+git switch --detach origin/dev
+git push origin HEAD:main
+```
+
+If Git refuses the push because `main` has a commit that `dev` lacks, stop and ask. Do not force it.
+
 ## Versioning
 
 `recall --version` is `CARGO_PKG_VERSION` of the running binary. Installed freshness is the embedded git commit (`RECALL_BUILD_COMMIT`), not the crate version.
 
 `recall update` already-up-to-date uses that running version. After a refresh or fast-forward install, print the checkout crate version from `cargo metadata` (`packages[].version` where `name == "recall"`), not the old binary's compile-time version.
 
-`scripts/check_version_bump.py` compares `Cargo.toml` with the current base tip, not an older merge-base. A `src/` change must bump the patch by 1 (`x.x.Z+1`). `Cargo.lock` must match. If the base already has that version, set the next patch. Any other bump fails unless the PR has the `semver:minor` or `semver:major` label. Matthew applies that label. CI reads the label. A local bigger bump sets `RECALL_SEMVER_LABEL` to the same label; CI ignores the variable. Do not add a public changelog unless the user asks.
+`scripts/check_version_bump.py` compares `Cargo.toml` with the current `origin/main`, also for a pull request into `dev`. A push to `main` is compared with what `main` was before it. A `src/` change must carry the patch version one above `main` (`x.x.Z+1`). If `dev` already has that version, keep it. `Cargo.lock` must match. If `main` already has that version, set the next patch. Any other bump fails unless the PR has the `semver:minor` or `semver:major` label. Matthew applies that label. In a batch with such a bump, every later pull request needs the label too, also a docs-only one. CI reads the label. A local bigger bump sets `RECALL_SEMVER_LABEL` to the same label; CI ignores the variable. Do not add a public changelog unless the user asks.
 
 For docs-only changes, run:
 
@@ -193,7 +209,7 @@ In sandboxed Codex sessions, SwiftPM may need elevated execution because it uses
 
 ## Pull requests
 
-Open a pull request when the user asks. Do not merge it. Do not create a tag unless the user asks. `recall update` still installs from `origin/main`.
+Open a pull request into `dev` when the user asks. "Branches and releases" above says when it may be merged. Never merge one into `main`. Do not create a tag unless the user asks. `recall update` still installs from `origin/main`.
 
 The body check is `scripts/pr_body_check <file> --head <sha>`. `--fix` drops a Cursor wrapper. Commit trailers are `scripts/check_identity.py --commit-msg`. The version rule is `scripts/check_version_bump.py`. CI calls those scripts.
 
@@ -201,7 +217,7 @@ The body check is `scripts/pr_body_check <file> --head <sha>`. `--fix` drops a C
 
 Source edits do not automatically replace the user's installed `~/.cargo/bin/recall` command. Do not install, commit, push, or run the networked updater unless the user requests it.
 
-For a clean end-user checkout after approved changes have been pushed, `recall update` verifies and updates `origin/main`, runs tests, builds the Swift helper, and reinstalls the command. During active development in a dirty checkout, verify normally and use `cargo install --path . --locked` only when the user asks to refresh the installed binary.
+For a clean end-user checkout after a release has moved `main`, `recall update` verifies and updates `origin/main`, runs tests, builds the Swift helper, and reinstalls the command. During active development in a dirty checkout, verify normally and use `cargo install --path . --locked` only when the user asks to refresh the installed binary.
 
 ## Skills
 
