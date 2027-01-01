@@ -59,6 +59,14 @@ impl TrackPlacement {
     pub fn gap_lengths_ms(&self) -> Vec<u64> {
         self.gaps.iter().map(|gap| gap.len_ms).collect()
     }
+
+    /// Moves the track later on the shared timeline.
+    pub fn shift(&mut self, by_ms: u64) {
+        self.offset_ms += by_ms;
+        for gap in &mut self.gaps {
+            gap.at_ms += by_ms;
+        }
+    }
 }
 
 /// Places every track. `tracks[i]` holds the parts of one track in order.
@@ -216,6 +224,18 @@ mod tests {
         );
         assert_eq!(placements[0].gap_lengths_ms(), vec![442]);
         assert_eq!(placements[1].offset_ms, 100);
+    }
+
+    #[test]
+    fn a_shifted_track_still_finds_the_moment_in_its_own_audio() {
+        let mic = vec![part(1, 400, 7_500), part(1, 8_342, 300_000)];
+        let mut placement = place(&[mic, vec![part(1, 0, 400_000)]]).unwrap().remove(0);
+        // One moment before the lost time between the parts, and one after it.
+        let before = [5_000, 10_000].map(|ms| placement.unaligned_ms(ms));
+        placement.shift(60_000);
+        assert_eq!(placement.offset_ms, 60_400);
+        let after = [65_000, 70_000].map(|ms| placement.unaligned_ms(ms));
+        assert_eq!(after, before);
     }
 
     #[test]

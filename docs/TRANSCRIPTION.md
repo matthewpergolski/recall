@@ -56,6 +56,26 @@ A time in `transcript.md` then means the same moment on both tracks, so lines ar
 
 Recall joins the parts back to back, as older versions did, when the start times cannot be used: a session recorded before this existed, the ScreenCaptureKit fallback recorder, a part with no record, or a start time that cannot be right. `.recall/transcription/full-debug-transcript.md` has a `## Timeline` paragraph that says which happened, how much silence was kept, and how many mic lines the bleed rules suppressed with and without the placement.
 
+### Takes Without Audio
+
+With `keep_audio = false`, the audio of a take is deleted after it has been transcribed. When you add a take, Recall cannot transcribe the earlier ones again, so it does this:
+
+- It keeps their lines in `transcript.md` unchanged, and the list of left-out mic lines too. Their times do not change, so the times in `meeting.md` stay right.
+- It places the new take after them.
+- It saves where things start in `.recall/timeline/transcript.json`: each take, the end of the last one, and each audio file the transcript was made from. Every transcription writes this file. It holds times and file names only.
+
+A take that still has its audio is transcribed again as before, and its lines are replaced, not doubled.
+
+A session transcribed before version 0.7.20 has no `transcript.json`. When none of its transcribed takes has audio, every line stays and the new take starts one second after the last line ends. Otherwise Recall transcribes the audio that is there, as older versions did.
+
+When a transcription fails, or the new transcript cannot be written, the old `transcript.md` stays whole and the new audio is not deleted.
+
+Limits:
+
+- The raw tracks and the combined timeline in `.recall/transcription/`, and the count of suppressed mic lines, cover only the audio that was transcribed last.
+- Deleting the audio of one take by hand, while an earlier take still has its audio, loses that take's lines at the next transcription.
+- Lines that an older version already erased cannot be brought back.
+
 ## Multi-Hour Calls
 
 Recall chunks each audio track with `ffmpeg` before sending it to the selected ASR engine. The default engine on Apple Silicon macOS 26+ is Apple SpeechAnalyzer. `--engine parakeet` uses `parakeet-mlx`. `--engine whisper` uses `whisper-cli`. The default chunk size is 600 seconds, or 10 minutes. If Apple is the default and SpeechAnalyzer is unavailable, Recall falls back to Parakeet. If SpeechAnalyzer passes its check and then fails on the audio, Recall runs the transcription again on the fallback. The fallback note gives the reason in both cases. Passing `--engine apple` or config `engine = "apple"` errors instead of falling back.

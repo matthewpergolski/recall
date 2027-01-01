@@ -312,7 +312,7 @@ recall export latest --output ~/Desktop/project-sync.md
 - `C`: open post-call chat with the selected agent after a take ends (ignored while recording). Shows one toast that meeting text may leave this machine, then hands the TTY to the agent and restores the ended dashboard when the agent exits. Same session stays selected. Also available as `recall chat [latest|id]`.
 - `Enter`: start recording when idle; end and finalize when recording; continue the same session after it ends
 - `Space`: mute or unmute Recall's microphone track while recording. Zoom/Teams/Meet stay unmuted; call audio keeps recording. Space does not start or end a take.
-- transcript progress starts after recording ends; a continued take re-transcribes the full concatenated audio
+- transcript progress starts after recording ends; a continued take re-transcribes all the audio the session still has
 - `r`: refresh detected sources
 - `m`: add a timestamped marker to the session
 - `n`: type a timestamped note, then `Enter` saves it with the session. Shift types capitals and symbols (`(`), not the unshifted key (`9`)
@@ -358,7 +358,7 @@ sessions/
 
 New folders are `{inverted-utc-key}-{YYYY-MM-DD_HHMM}-{zone}-{slug}`. The 12-digit key is `999999999999` minus the UTC `YYYYMMDDHHMM`, so VS Code Explorer, Finder, and `ls` A-Z list newest first. The readable stamp is 24-hour local time in `timezone` from config, the Mac IANA zone if that is omitted, or US Eastern as a last resort. The zone token comes from that instant's abbreviation (`CST`/`CDT` → `ct`, `EST`/`EDT` → `et`, `UTC` → `utc`). Older ISO `YYYY-MM-DD_HHMM-et-…` and am/pm `MM-DD-YYYY_H-MMapm-et-…` folders remain valid session IDs.
 
-`keep_audio = false` still records into `audio/` during a take. After a successful transcript, Recall unlinks those m4as once you leave the session (new folder, quit, or detached CLI transcribe). It never deletes audio while you are still in that TUI session, while recording, or if transcription failed. Resume can append a new take; earlier discarded takes stay transcript-only.
+`keep_audio = false` still records into `audio/` during a take. After a successful transcript, Recall unlinks those m4as once you leave the session (new folder, quit, or detached CLI transcribe). It never deletes audio while you are still in that TUI session, while recording, or if transcription failed. Resume can append a new take. The lines of takes whose audio is gone stay in `transcript.md` as they were, and the new take is placed after them.
 
 `meeting.md` is the normal reading view. `transcript.md` is the clean source record. Pasted note images are ordinary files under `images/`, linked from `.recall/notes.md` and `meeting.md`. Audio and internal/debug artifacts remain available without crowding the session root. Recall continues to recognize sessions created with the older expanded layout.
 

@@ -364,6 +364,19 @@ fn transcribe_keeps_lines_of_a_transcript_it_cannot_read() {
     assert_eq!(session.audio_files(), ["mic-003.m4a"]);
 }
 
+#[test]
+fn transcribe_keeps_lines_of_a_first_take_deleted_by_hand() {
+    let session = Session::new("by-hand");
+    session.keep_audio(true);
+    session.add_take(1, &["Budget is the first topic today"], &[], true);
+    session.add_take(2, &["Warehouse keys are with Dana"], &[], true);
+    let expected = session.transcribe();
+    assert_eq!(expected.len(), 2);
+
+    fs::remove_file(session.path.join("audio/mic-001.m4a")).unwrap();
+    assert_eq!(session.transcribe(), expected);
+}
+
 /// Every take is transcribed from its audio, as before this rule existed.
 #[test]
 fn transcribe_keeps_lines_out_of_the_way_when_audio_is_kept() {
