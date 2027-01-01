@@ -3,7 +3,7 @@
 use std::io::{self, Write};
 use std::path::Path;
 
-use super::{Findings, Hit, Label, Meeting};
+use super::{printable, shown, Findings, Folder, Hit, Label, Meeting};
 
 const LINES_SHOWN: usize = 5;
 const MEETINGS_SHOWN: usize = 20;
@@ -23,25 +23,32 @@ pub fn write(
     name_for: impl Fn(&Path) -> String,
 ) -> io::Result<()> {
     let mut left_to_show = MEETINGS_SHOWN;
+    let mut not_shown = Vec::new();
     for folder in &findings.folders {
-        if left_to_show == 0 {
-            break;
+        let showing = folder.meetings.len().min(left_to_show);
+        left_to_show -= showing;
+        if showing < folder.meetings.len() {
+            not_shown.push((folder, folder.meetings.len() - showing));
+        }
+        if showing == 0 {
+            continue;
         }
         if matches!(scope, Scope::Places) {
-            writeln!(out, "Recall sessions in {}\n", folder.path.display())?;
+            writeln!(out, "Recall sessions in {}\n", shown(&folder.path))?;
         }
-        for meeting in folder.meetings.iter().take(left_to_show) {
+        for meeting in &folder.meetings[..showing] {
             write_meeting(out, meeting, &name_for(&meeting.path))?;
-            left_to_show -= 1;
         }
     }
+    write_not_shown(out, &not_shown, scope)?;
     write_totals(out, findings, scope)?;
     out.flush()
 }
 
 fn write_meeting(out: &mut impl Write, meeting: &Meeting, name: &str) -> io::Result<()> {
-    writeln!(out, "{}    {name}", printable(&meeting.title))?;
-    writeln!(out, "  {}", meeting.path.display())?;
+    let title = printable(&meeting.title);
+    writeln!(out, "{title}    {}", printable(name))?;
+    writeln!(out, "  {}", shown(&meeting.path))?;
     for hit in meeting.hits.iter().take(LINES_SHOWN) {
         write_hit(out, hit)?;
     }
@@ -61,26 +68,37 @@ fn write_hit(out: &mut impl Write, hit: &Hit) -> io::Result<()> {
     writeln!(out, "  {label} {}", printable(&hit.text))
 }
 
+/// The meetings over the limit. With `--all` each folder is named, so that
+/// `--storage` can be pointed at it.
+fn write_not_shown(
+    out: &mut impl Write,
+    not_shown: &[(&Folder, usize)],
+    scope: Scope,
+) -> io::Result<()> {
+    for (folder, count) in not_shown {
+        let more = counted(*count, "more meeting", "more meetings");
+        match scope {
+            Scope::Folder(_) => writeln!(out, "{more}.")?,
+            Scope::Places => writeln!(out, "{more} in {}", shown(&folder.path))?,
+        }
+    }
+    if !not_shown.is_empty() {
+        writeln!(out)?;
+    }
+    Ok(())
+}
+
 fn write_totals(out: &mut impl Write, findings: &Findings, scope: Scope) -> io::Result<()> {
     let meetings = findings.folders.iter().flat_map(|folder| &folder.meetings);
     let found = meetings.clone().count();
     let lines: usize = meetings.map(|meeting| meeting.hits.len()).sum();
-
-    if found > MEETINGS_SHOWN {
-        let hidden = found - MEETINGS_SHOWN;
-        writeln!(
-            out,
-            "{}.\n",
-            counted(hidden, "more meeting", "more meetings")
-        )?;
-    }
 
     let searched = counted(findings.searched, "meeting", "meetings");
     let searched = match scope {
         Scope::Folder(folder) => {
             let full = folder.canonicalize();
             let folder = full.as_deref().unwrap_or(folder);
-            format!("Searched {searched} in {}", folder.display())
+            format!("Searched {searched} in {}", shown(folder))
         }
         Scope::Places => format!("Searched {searched} in every folder Recall has used"),
     };
@@ -112,12 +130,4 @@ fn write_totals(out: &mut impl Write, findings: &Findings, scope: Scope) -> io::
 
 fn counted(count: usize, one: &str, many: &str) -> String {
     format!("{count} {}", if count == 1 { one } else { many })
-}
-
-/// Meeting text comes from speech and from agents. Control characters in it
-/// must not reach the terminal.
-fn printable(text: &str) -> String {
-    text.chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect()
 }

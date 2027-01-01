@@ -45,11 +45,13 @@ impl PlainLookup {
     }
 }
 
-/// Quoted when a shell would split it, so it can be pasted as one argument.
+/// Quoted unless every character is plain to a shell, so that it can be pasted
+/// as one argument.
 fn shell_word(text: &str) -> String {
-    if text.contains(char::is_whitespace) {
-        format!("'{}'", text.replace('\'', r"'\''"))
-    } else {
+    let plain = |c: char| c.is_alphanumeric() || "@%+=:,./-_".contains(c);
+    if text.chars().all(plain) {
         text.to_string()
+    } else {
+        format!("'{}'", text.replace('\'', r"'\''"))
     }
 }

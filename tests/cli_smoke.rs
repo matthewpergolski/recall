@@ -7,6 +7,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 mod search;
 #[path = "cli_smoke/search_folders.rs"]
 mod search_folders;
+#[path = "cli_smoke/search_paths.rs"]
+mod search_paths;
 #[path = "cli_smoke/search_support.rs"]
 mod search_support;
 #[path = "cli_smoke/search_unhappy.rs"]

@@ -429,9 +429,12 @@ recall search budget --all                     # every folder Recall has used
 recall search budget --storage ~/work/sessions # another folder
 ```
 
-- Every word must be on the same line, in any order and any case. A word matches the start of a word, so `budget` finds "budgets" and `art` does not find "start". Accents count: `jose` does not find "José".
+- Every word must be on the same line, in any order and any case. A word matches the start of a word, so `budget` finds "budgets" and `art` does not find "start".
+- A hyphen you type also finds the words written apart: `follow-up` finds "follow up". It does not work the other way, so `followup` and `email` miss "follow-up" and "e-mail".
+- Latin accents do not matter: `jose` finds "José" and `José` finds "Jose". This covers Western and Central European letters, including `ø`, `đ` and `ł`, and any Latin letter stored with a separate accent mark. Other accented letters, such as Vietnamese ones stored as one character, must be typed as written. Other alphabets keep their marks.
+- A comma between thousands does not matter: `5000` finds "$5,000".
 - It reads each session's title, the spoken and left-out lines of `transcript.md`, and `meeting.md`. Older sessions without `meeting.md` have their separate note files read. Headings, headers and placeholders never match.
-- Meetings are listed newest first, with at most 5 lines per meeting and 20 meetings.
+- Meetings are listed newest first, with at most 5 lines per meeting and 20 meetings. With `--all`, this folder fills the 20 first. Each folder with meetings left over is then named with their count, so you can search it with `--storage`.
 - The name after each title opens that meeting in other commands, such as `recall open <name>`, run from the same folder. It is the full path when a shorter name would not find it.
 - Lines marked `left out` are mic lines that had no speech under them. They may be a quiet voice.
 - Search only reads. It writes no file, starts no other program and sends nothing. It does not add the folder to `recall places`.

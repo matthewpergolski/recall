@@ -6,6 +6,7 @@
 //! it does not add the folder to the list of places.
 
 mod filler;
+mod fold;
 mod names;
 mod report;
 mod session_text;
@@ -14,7 +15,7 @@ mod words;
 use std::io::{self, BufWriter};
 use std::path::{Path, PathBuf};
 
-use crate::session::{default_storage_dir, list_sessions};
+use crate::session::{default_storage_dir, list_sessions, metadata_path};
 use names::PlainLookup;
 use words::Query;
 
@@ -105,6 +106,10 @@ pub fn command(args: Vec<String>, storage_dir: Option<PathBuf>) {
 }
 
 fn run(request: &Request) -> io::Result<()> {
+    // A mistyped folder would otherwise look like one with no matches.
+    if let Some(chosen) = request.storage_dir.as_deref().filter(|dir| !dir.exists()) {
+        eprintln!("No such folder: {}", shown(chosen));
+    }
     let current = match &request.storage_dir {
         Some(storage_dir) => storage_dir.clone(),
         None => default_storage_dir()?,
@@ -149,6 +154,7 @@ fn search(query: &Query, folders: &[PathBuf]) -> Findings {
                 continue;
             }
         };
+        warn_unopenable_sessions(&folder);
         let mut meetings = Vec::new();
         for session in sessions {
             findings.searched += 1;
@@ -179,6 +185,33 @@ fn search(query: &Query, folders: &[PathBuf]) -> Findings {
     findings
 }
 
+/// `list_sessions` drops a folder it cannot look into. This says which ones.
+fn warn_unopenable_sessions(folder: &Path) {
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return;
+    };
+    for path in entries.flatten().map(|entry| entry.path()) {
+        match std::fs::metadata(metadata_path(&path)) {
+            Err(error) if path.is_dir() && error.kind() != io::ErrorKind::NotFound => {
+                warn_unreadable(&path, &error);
+            }
+            _ => {}
+        }
+    }
+}
+
 fn warn_unreadable(path: &Path, error: &dyn std::fmt::Display) {
-    eprintln!("Could not read {}: {error}", path.display());
+    eprintln!("Could not read {}: {error}", shown(path));
+}
+
+/// Meeting text comes from speech and agents, and a folder may come from
+/// anywhere. Control characters in either must not reach the terminal.
+fn printable(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
+fn shown(path: &Path) -> String {
+    printable(&path.display().to_string())
 }

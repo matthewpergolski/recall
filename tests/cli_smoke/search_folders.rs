@@ -162,3 +162,33 @@ fn search_takes_the_configured_folder_unless_storage_is_given() {
         assert!(!found.contains("Budget talk configured"), "{found}");
     }
 }
+
+#[test]
+fn search_all_says_which_folder_holds_the_meetings_it_did_not_show() {
+    let project = Project::new("search-hidden");
+    let other = project.root.join("other");
+    let third = project.root.join("third");
+    let notes = [("meeting.md", "budget\n")];
+    for n in 1..=21 {
+        meeting(&project.sessions, &format!("old-{n}"), n, "Old", &notes);
+    }
+    for (folder, name) in [(&other, "newer"), (&third, "newest-a")] {
+        meeting(folder, name, 100, "New", &notes);
+    }
+    meeting(&third, "newest-b", 101, "New", &notes);
+    project.list_places(&[&other, &third]);
+
+    let found = project.search(&["budget", "--all"]);
+    let hidden = format!(
+        "1 more meeting in {}\n1 more meeting in {}\n2 more meetings in {}\n\n\
+         24 lines in 24 meetings.",
+        project.sessions.display(),
+        other.display(),
+        third.display()
+    );
+    assert!(found.contains(&hidden), "{found}");
+    assert!(!found.contains("newer"), "{found}");
+    // A folder with nothing shown gets no heading over an empty space.
+    let heading = format!("Recall sessions in {}", other.display());
+    assert!(!found.contains(&heading), "{found}");
+}

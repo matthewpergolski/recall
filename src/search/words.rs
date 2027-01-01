@@ -2,12 +2,17 @@
 //!
 //! Every word of the query must be on the line, in any order and any case,
 //! and each must match at the start of a word: `budget` finds "budgets" and
-//! `art` does not find "start". Accents are kept, so "jose" does not find
-//! "José".
+//! `art` does not find "start".
+
+use super::fold::fold;
 
 /// Punctuation around a typed word that is not part of it: `friday?` means
 /// "friday". Signs such as `$`, `#` and `+` are kept.
 const QUERY_EDGES: &str = ".,;:!?\"'()[]{}«»“”‘’";
+
+/// A typed hyphen also finds the words written apart: "follow-up" is often
+/// transcribed "follow up".
+const HYPHENS: [char; 3] = ['-', '\u{2010}', '\u{2011}'];
 
 pub struct Query {
     words: Vec<String>,
@@ -18,7 +23,7 @@ impl Query {
     pub fn new(args: &[String]) -> Option<Self> {
         let words: Vec<String> = args
             .iter()
-            .flat_map(|arg| arg.split_whitespace())
+            .flat_map(|arg| arg.split(|c: char| c.is_whitespace() || HYPHENS.contains(&c)))
             .map(|word| fold(word.trim_matches(|c| QUERY_EDGES.contains(c))))
             .filter(|word| word.chars().any(char::is_alphanumeric))
             .collect();
@@ -29,18 +34,6 @@ impl Query {
         let line = fold(line);
         self.words.iter().all(|word| starts_a_word(&line, word))
     }
-}
-
-/// Lowercase, with the spellings that mean the same letter made one.
-fn fold(text: &str) -> String {
-    text.chars()
-        .flat_map(char::to_lowercase)
-        .map(|c| match c {
-            'ς' => 'σ',
-            '’' => '\'',
-            other => other,
-        })
-        .collect()
 }
 
 fn starts_a_word(line: &str, word: &str) -> bool {
@@ -137,5 +130,49 @@ mod tests {
     fn search_rejects_a_query_with_nothing_to_look_for() {
         assert!(Query::new(&[]).is_none());
         assert!(Query::new(&["  ".to_string(), "?!".to_string()]).is_none());
+    }
+
+    #[test]
+    fn search_reads_a_hyphen_in_the_query_as_a_space() {
+        for typed in ["follow-up", "follow\u{2010}up", "follow\u{2011}up"] {
+            assert!(query(typed).matches("Let's do a follow up"), "{typed}");
+            assert!(query(typed).matches("Send the follow-up"), "{typed}");
+            assert!(!query(typed).matches("We will follow"), "{typed}");
+        }
+    }
+
+    #[test]
+    fn search_ignores_latin_accents_in_both_stored_forms() {
+        // One character for the accented letter, or a letter and then a mark.
+        let (composed, decomposed) = ("Jos\u{e9}", "Jose\u{301}");
+        for typed in ["jose", composed, decomposed] {
+            for stored in ["Jose", composed, decomposed] {
+                let line = format!("Ask {stored} today");
+                assert!(query(typed).matches(&line), "{typed} in {line}");
+            }
+        }
+        assert!(query("zoe francois soren lukasz").matches("Zoë, François, Søren, Łukasz"));
+        assert!(query("istanbul").matches("İstanbul"));
+        // Two marks on one letter.
+        assert!(query("viet").matches("Vie\u{323}\u{302}t"));
+    }
+
+    #[test]
+    fn search_keeps_the_marks_of_other_alphabets() {
+        assert!(!query("\u{438}").matches("\u{439}"));
+        assert!(!query("\u{43c}\u{43e}\u{438}").matches("\u{43c}\u{43e}\u{439}"));
+        assert!(!query("\u{438}\u{306}").matches("\u{438}x"));
+        assert!(!query("\u{304b}").matches("\u{304c}"));
+    }
+
+    #[test]
+    fn search_matches_a_number_with_or_without_thousands_commas() {
+        assert!(query("5000").matches("a budget of $5,000."));
+        assert!(query("$5,000").matches("a budget of $5000"));
+        assert!(query("1200000").matches("1,200,000 rows"));
+        assert!(!query("000").matches("$5,000"));
+        // Not thousands: the groups are not three digits.
+        assert!(query("2026").matches("May 5,2026"));
+        assert!(query("13").matches("items 12,13"));
     }
 }
