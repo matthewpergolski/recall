@@ -172,17 +172,40 @@ The installed `~/.cargo/bin/recall` is a separate binary. Source edits are verif
 
 - `main` is what users get. `scripts/install.sh` clones it, and `recall update` installs `origin/main`. It changes only when Matthew says yes to a batch.
 - `dev` holds finished work that waits for that yes. Start a branch from `origin/dev` and point its pull request at `dev`.
-- A pull request may be merged into `dev` when its checks are green and somebody who did not write it has reviewed it.
+- A pull request may land on `dev` when its checks are green and a separate reviewer, who did not write it, has accepted it.
+- Ask Matthew before a change lands when it can delete, overwrite, or move recordings, transcripts, or notes, or when it is on the "Ask first" list under "Working".
 - All the work on `dev` since the last release is one batch. A batch has one version number, one step above `main`.
-- A release moves `main` forward to `dev`. Do not squash and do not use a pull request (GitHub only squashes here), so that both branches keep the same history. After Matthew's yes, and when the checks on `dev` are green, run this in a clean checkout:
+
+### Land a pull request on `dev`
+
+Do not use GitHub's merge button. It makes GitHub the committer, and the identity check fails. Squash in a clean checkout instead:
 
 ```sh
 git fetch origin
 git switch --detach origin/dev
-git push origin HEAD:main
+git merge --squash <head commit of the pull request>
+git -c user.name='recall contributors' -c user.email=contributors@recall.invalid commit -m '<title> (#<number>)'
+git push origin HEAD:dev
 ```
 
-If Git refuses the push because `main` has a commit that `dev` lacks, stop and ask. Do not force it.
+Then close the pull request by hand, with a comment that names the new commit on `dev`. GitHub shows it as closed, not merged. Check that the run on `dev` is green.
+
+### Release `dev` to `main`
+
+A release moves `main` forward to a commit on `dev`. Do not squash and do not use a pull request, so that both branches keep the same history.
+
+1. Check that the run on `dev` is green at the commit you will name.
+2. Ask Matthew. Name the exact commit and what the batch brings. Only Matthew's yes to that named batch counts.
+3. Push exactly that commit from a clean checkout, also when `dev` has moved on since:
+
+```sh
+git fetch origin
+git switch --detach <approved commit>
+./scripts/check.sh
+git push origin <approved commit>:main
+```
+
+If `check.sh` fails, do not push. If Git refuses the push because `main` has a commit that `dev` lacks, stop and ask. Do not force it.
 
 ## Versioning
 
@@ -209,7 +232,7 @@ In sandboxed Codex sessions, SwiftPM may need elevated execution because it uses
 
 ## Pull requests
 
-Open a pull request into `dev` when the user asks. "Branches and releases" above says when it may be merged. Never merge one into `main`. Do not create a tag unless the user asks. `recall update` still installs from `origin/main`.
+Open a pull request when the user asks, with `gh pr create --base dev`. "Branches and releases" above says when and how it lands. Never merge one into `main`. Do not create a tag unless the user asks. `recall update` still installs from `origin/main`.
 
 The body check is `scripts/pr_body_check <file> --head <sha>`. `--fix` drops a Cursor wrapper. Commit trailers are `scripts/check_identity.py --commit-msg`. The version rule is `scripts/check_version_bump.py`. CI calls those scripts.
 

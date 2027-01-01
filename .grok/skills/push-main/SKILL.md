@@ -8,16 +8,16 @@ description: >-
 
 # Push Recall to main
 
-Finished work goes to `dev` through a pull request. `main` moves only after Matthew says yes to the batch on `dev`. Follow "Branches and releases" in `AGENTS.md` for both.
+Finished work goes to `dev` through a pull request. `main` moves only after Matthew says yes to a batch on `dev`, named by its exact commit. Follow "Branches and releases" in `AGENTS.md` for both.
 
-Ship the batch on `origin/dev` to `origin/main` and check `Cargo.toml` `version` from **`origin/main`**, not from conversation memory.
+Ship that commit to `origin/main` and check `Cargo.toml` `version` from **`origin/main`**, not from conversation memory.
 
 `recall --version` is `CARGO_PKG_VERSION`. Git history on `main` stayed `0.1.0` through resume, Parakeet, continue-session, and other user-facing commits. Installed freshness is still the embedded git commit; the crate version is what humans read. Bump rules live in `AGENTS.md` (Versioning). This skill only computes the number and runs the push.
 
 ## Mode
 
 - Default `/push-main` or "what version would this be?" → **plan only**. Print the table. Do not commit or push.
-- `/push-main push` or the user said to push/ship this change now → plan, then execute if checks pass.
+- `/push-main push` → plan, then execute if checks pass and Matthew has said yes to the batch at the exact commit in the plan. No other request to push or ship counts as that yes.
 
 Do not `cargo install`, do not run `recall update`, and do not push a different worktree's commits.
 
@@ -34,8 +34,9 @@ git worktree list
 Stop if:
 
 - This is not the Recall repo.
-- The checkout is not at `origin/dev`, or Matthew has not said yes to this batch.
-- `origin/main` is not an ancestor of `origin/dev`.
+- The checkout is not at the commit that will ship: the one Matthew approved or, before that yes, the one you will name in the question.
+- That commit is not on `origin/dev`, or `origin/main` is not an ancestor of it.
+- The checks on `dev` are not green at that commit.
 - The working tree is not clean.
 
 ## 2. Evaluate version from git
@@ -77,23 +78,25 @@ Do not invent 1.0. Do not add a changelog unless asked. Do not use git tags unle
 
 Print this before any commit:
 
-- checkout path and branch
+- checkout path and the exact commit that would ship
 - files that would ship vs `origin/main`
 - `--kind` and script JSON (`released`, `working`, `proposed`, `status`)
 - verify commands you will run
-- the commits in the batch (`git log --oneline origin/main..origin/dev`)
+- the commits in the batch (`git log --oneline origin/main..HEAD`)
 
-Wait for push mode before executing.
+Ask Matthew for a yes to this batch and name the commit. Wait for that yes and for push mode before executing.
 
 ## 4. Verify
 
 Follow **Verification** in `AGENTS.md` for the files in this ship (Rust, docs-only, and/or Swift helper). For capture/resume/TUI session-mode changes, also follow that file's Ghostty TUI smoke and feature-capture rules (temp `--storage`, short recording, delete temp session, do not touch other Ghostty tabs).
 
+Run `./scripts/check.sh` at the commit that will ship, in every case.
+
 Stop on failure.
 
 ## 5. Execute (push mode only)
 
-1. `git push origin HEAD:main`. Do not squash, rebase, or force-push.
+1. `git push origin <approved commit>:main`. Push exactly that commit, also when `dev` has moved on. Do not squash, rebase, or force-push.
 2. Report: `git log -1 --oneline`, `released` → `working`, and that the installed `~/.cargo/bin/recall` was **not** refreshed unless the user asked.
 
 Do not commit `sessions/`, `memory-bank/`, `models/`, `tools/`, or build output.
