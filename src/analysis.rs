@@ -17,6 +17,7 @@ use crate::citations::{
     format_time, note_lines, parse_time, timed_lines, trace, trace_note, NoteLine, Quote, Source,
     TranscriptLine,
 };
+use crate::opencode_tools_off::deny_opencode_tools;
 use crate::session::{
     analysis_dir, markers_path, metadata_path, notes_path, read_session_title,
     resolve_named_or_latest, session_entries, unique_session_path,
@@ -445,7 +446,8 @@ fn prepare_chat_command_with(
 }
 
 /// Analysis command for `agent`. `{prompt}` and `{transcript}` are substituted
-/// only in the built-in profile arguments.
+/// only in the built-in profile arguments. Cline, OpenCode, and pi start with
+/// their tools off: the prompt already holds everything the analysis needs.
 pub fn prepare_analysis_command(
     agent: &str,
     launch: &AgentLaunchConfig,
@@ -464,14 +466,18 @@ fn prepare_analysis_command_with(
 ) -> Result<PreparedCommand, String> {
     let profile = agent_profile(agent).ok_or_else(|| unknown_agent_message(agent))?;
     let transcript = transcript_path.to_string_lossy();
-    assemble_launch(
+    let mut prepared = assemble_launch(
         agent,
         profile.command,
         profile.args,
         launch,
         &[("{prompt}", prompt), ("{transcript}", transcript.as_ref())],
         lookup,
-    )
+    )?;
+    if agent == "opencode" {
+        deny_opencode_tools(&mut prepared.env, lookup)?;
+    }
+    Ok(prepared)
 }
 
 fn unknown_agent_message(agent: &str) -> String {
@@ -498,7 +504,7 @@ fn agent_profile(agent: &str) -> Option<AgentProfile> {
         }),
         "cline" => Some(AgentProfile {
             command: "cline",
-            args: &["--json", "{prompt}"],
+            args: &["--json", "--auto-approve", "false", "{prompt}"],
             raw_output_file: "agent-raw-output.jsonl",
         }),
         "codex" => Some(AgentProfile {
@@ -526,7 +532,7 @@ fn agent_profile(agent: &str) -> Option<AgentProfile> {
         }),
         "pi" => Some(AgentProfile {
             command: "pi",
-            args: &["--mode", "json", "--no-session", "{prompt}"],
+            args: &["--mode", "json", "--no-session", "--no-tools", "{prompt}"],
             raw_output_file: "agent-raw-output.jsonl",
         }),
         _ => None,
@@ -1554,7 +1560,10 @@ mod tests {
                 "grok",
                 vec!["grok", "-p", "PROMPT", "--output-format", "json"],
             ),
-            ("cline", vec!["cline", "--json", "PROMPT"]),
+            (
+                "cline",
+                vec!["cline", "--json", "--auto-approve", "false", "PROMPT"],
+            ),
             ("codex", vec!["codex", "exec", "--json", "PROMPT"]),
             (
                 "claude",
@@ -1580,7 +1589,17 @@ mod tests {
                     "PROMPT",
                 ],
             ),
-            ("pi", vec!["pi", "--mode", "json", "--no-session", "PROMPT"]),
+            (
+                "pi",
+                vec![
+                    "pi",
+                    "--mode",
+                    "json",
+                    "--no-session",
+                    "--no-tools",
+                    "PROMPT",
+                ],
+            ),
         ];
         let chat = [
             ("grok", vec!["grok", "--prompt", "PROMPT"]),
@@ -1667,7 +1686,15 @@ mod tests {
             ),
             (
                 "cline",
-                vec!["cline", "--model", "sonnet", "--json", "PROMPT"],
+                vec![
+                    "cline",
+                    "--model",
+                    "sonnet",
+                    "--json",
+                    "--auto-approve",
+                    "false",
+                    "PROMPT",
+                ],
             ),
             (
                 "codex",
@@ -1710,6 +1737,7 @@ mod tests {
                     "--mode",
                     "json",
                     "--no-session",
+                    "--no-tools",
                     "PROMPT",
                 ],
             ),
@@ -1720,6 +1748,8 @@ mod tests {
             "--bare",
             "--mode",
             "--no-session",
+            "--no-tools",
+            "--auto-approve",
             "--format",
             "--pure",
             "exec",

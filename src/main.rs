@@ -7,6 +7,7 @@ mod config;
 mod doctor_install;
 mod loudness;
 mod mic_recorder;
+mod opencode_tools_off;
 mod places;
 mod session;
 mod system_recorder;
@@ -162,6 +163,7 @@ ANALYZE OPTIONS:
     --storage <path>                      Storage directory for latest lookup
     --generation <n>                      Publish only if this take is still current
     --dry-run                             Write analysis prompt without running agent
+    cline, opencode, and pi analyze with their tools off
 
 CHAT OPTIONS:
     recall chat latest [options]

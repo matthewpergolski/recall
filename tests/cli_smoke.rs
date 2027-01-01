@@ -748,3 +748,110 @@ fn a_dry_run_writes_a_prompt_that_holds_the_notes() {
 
     let _ = fs::remove_dir_all(storage);
 }
+
+/// What a stand-in agent was started with by `recall analyze`.
+struct StandInRun {
+    args: Vec<String>,
+    opencode_config: String,
+}
+
+/// Runs `recall analyze` with a stand-in for `agent`, set up through
+/// `[analysis.<agent>]` with one user flag, one user variable, and `extra`.
+#[cfg(unix)]
+fn analyze_with_stand_in(agent: &str, extra: &str) -> StandInRun {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = unique_storage(&format!("tools-off-{agent}"));
+    let storage = root.join("sessions");
+    let folder = "2026-06-01_0900-et-standup";
+    make_session(&storage, folder, 300);
+    let session = storage.join(folder);
+    fs::write(
+        session.join("transcript.md"),
+        "# Standup\n\n- [00:01.000 - 00:03.000] **mic:** We should send the deck this week.\n",
+    )
+    .unwrap();
+
+    let stand_in = root.join("stand-in-agent");
+    fs::write(
+        &stand_in,
+        r#"#!/bin/sh
+printf '%s\0' "$@" >"$RECORD_DIR/args"
+printf '%s' "$OPENCODE_CONFIG_CONTENT" >"$RECORD_DIR/opencode-config"
+echo '{"summary":"Done","decisions":[],"action_items":[],"questions":[],"followups":[]}'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&stand_in, fs::Permissions::from_mode(0o755)).unwrap();
+
+    fs::create_dir_all(root.join("recall")).unwrap();
+    fs::write(
+        root.join("recall/config.toml"),
+        format!(
+            "[analysis.{agent}]\ncommand = \"{}\"\narg = \"--model\"\narg = \"user-model\"\nenv.RECORD_DIR = \"{}\"\n{extra}",
+            stand_in.display(),
+            root.display(),
+        ),
+    )
+    .unwrap();
+
+    let output = recall()
+        .env("XDG_CONFIG_HOME", &root)
+        .env_remove("OPENCODE_CONFIG_CONTENT")
+        .arg("analyze")
+        .arg(&session)
+        .args(["--agent", agent])
+        .output()
+        .expect("failed to run recall analyze");
+    assert!(output.status.success(), "{}", output_text(&output));
+    assert!(session.join("meeting.md").is_file());
+
+    let args = fs::read_to_string(root.join("args")).unwrap();
+    let run = StandInRun {
+        args: args.split_terminator('\0').map(str::to_string).collect(),
+        opencode_config: fs::read_to_string(root.join("opencode-config")).unwrap(),
+    };
+    assert!(run.args.iter().any(|arg| arg == "user-model"), "{agent}");
+    let _ = fs::remove_dir_all(root);
+    run
+}
+
+#[cfg(unix)]
+#[test]
+fn analyze_tools_off_cline() {
+    let run = analyze_with_stand_in("cline", "");
+    assert!(
+        run.args
+            .windows(2)
+            .any(|pair| pair == ["--auto-approve", "false"]),
+        "{:?}",
+        &run.args[..run.args.len() - 1]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn analyze_tools_off_pi() {
+    let run = analyze_with_stand_in("pi", "");
+    assert!(
+        run.args.iter().any(|arg| arg == "--no-tools"),
+        "{:?}",
+        &run.args[..run.args.len() - 1]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn analyze_tools_off_opencode() {
+    let user = r#"env.OPENCODE_CONFIG_CONTENT = "{"model":"user/model"}""#;
+    let run = analyze_with_stand_in("opencode", user);
+    let config: serde_json::Value = serde_json::from_str(&run.opencode_config).unwrap();
+    let deny = serde_json::json!({ "*": "deny" });
+    assert_eq!(config["permission"], deny, "{config}");
+    let default_agent = config["default_agent"].as_str().expect("default_agent");
+    assert_eq!(
+        config["agent"][default_agent]["permission"], deny,
+        "{config}"
+    );
+    assert_eq!(config["model"], "user/model", "{config}");
+}

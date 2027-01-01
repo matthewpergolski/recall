@@ -206,6 +206,8 @@ Supported built-in agent profiles:
 - `opencode`
 - `pi`
 
+Analysis needs no tools, so Recall starts `cline`, `opencode`, and `pi` with them off. [Tools During Analysis](docs/AGENT_ANALYSIS.md#tools-during-analysis) lists the flags of your own that turn them back on.
+
 Run analysis manually:
 
 ```sh
