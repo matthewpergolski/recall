@@ -28,7 +28,7 @@ const MODE_DENY_KEY: &str = "****";
 /// tools again at the top level.
 const BUILTIN_AGENTS: [&str; 4] = ["build", "plan", "general", "explore"];
 /// A program that hangs or never stops printing must not hold up analysis.
-const SETTINGS_TIME_LIMIT: Duration = Duration::from_secs(60);
+pub const SETTINGS_TIME_LIMIT: Duration = Duration::from_secs(60);
 const SETTINGS_SIZE_LIMIT: u64 = 16 * 1024 * 1024;
 
 /// Adds the rules to the child environment. A value that is already set, by
@@ -72,7 +72,7 @@ fn saved_settings(prepared: &PreparedCommand, time_limit: Duration) -> Result<Va
 
 /// What `command` prints, or `None` when it fails, runs past `time_limit`, or
 /// is cut off at the size limit before it ends.
-fn printed_within(mut command: Command, time_limit: Duration) -> Option<Vec<u8>> {
+pub fn printed_within(mut command: Command, time_limit: Duration) -> Option<Vec<u8>> {
     let deadline = Instant::now() + time_limit;
     let mut child = command
         .stdin(Stdio::null())

@@ -753,11 +753,13 @@ fn a_dry_run_writes_a_prompt_that_holds_the_notes() {
 struct StandInRun {
     args: Vec<String>,
     opencode_config: String,
+    server_query: String,
 }
 
 /// Runs `recall analyze` with a stand-in for `agent`, set up through
 /// `[analysis.<agent>]` with one user flag, one user variable, and `extra`.
-/// The stand-in also answers OpenCode's `debug config` with `$SAVED_SETTINGS`.
+/// The stand-in also answers OpenCode's `debug config` with `$SAVED_SETTINGS`
+/// and Codex's `mcp list` with `$SAVED_SERVERS`. `$TOO_OLD` makes it refuse a flag.
 /// A failed analysis returns its output, once it is known the agent never ran.
 #[cfg(unix)]
 fn analyze_with_stand_in(agent: &str, extra: &str) -> Result<StandInRun, String> {
@@ -779,6 +781,8 @@ fn analyze_with_stand_in(agent: &str, extra: &str) -> Result<StandInRun, String>
         &stand_in,
         r#"#!/bin/sh
 if [ "$1" = debug ]; then printf '%s' "$SAVED_SETTINGS"; exit; fi
+case "$*" in *"mcp list --json") printf '%s' "${SAVED_SERVERS-[]}"; printf '%s\n' "$@" >"$RECORD_DIR/query"; exit;; esac
+if [ -n "$TOO_OLD" ]; then echo "error: unexpected argument '--deny' found" >&2; exit 2; fi
 printf '%s\0' "$@" >"$RECORD_DIR/args"
 printf '%s' "$OPENCODE_CONFIG_CONTENT" >"$RECORD_DIR/opencode-config"
 echo '{"summary":"Done","decisions":[],"action_items":[],"questions":[],"followups":[]}'
@@ -818,6 +822,7 @@ echo '{"summary":"Done","decisions":[],"action_items":[],"questions":[],"followu
     let run = StandInRun {
         args: args.split_terminator('\0').map(str::to_string).collect(),
         opencode_config: fs::read_to_string(root.join("opencode-config")).unwrap(),
+        server_query: fs::read_to_string(root.join("query")).unwrap_or_default(),
     };
     assert!(run.args.iter().any(|arg| arg == "user-model"), "{agent}");
     let _ = fs::remove_dir_all(root);
@@ -874,4 +879,77 @@ fn analyze_tools_off_opencode_stops_without_the_saved_settings() {
         Err(error) => error,
     };
     assert!(error.contains("transcript was not sent"), "{error}");
+}
+
+#[cfg(unix)]
+fn has_pair(args: &[String], flag: &str, value: &str) -> bool {
+    args.windows(2).any(|pair| pair == [flag, value])
+}
+
+#[cfg(unix)]
+#[test]
+fn analyze_tools_off_grok() {
+    let run = analyze_with_stand_in("grok", "").unwrap();
+    assert!(has_pair(&run.args, "--deny", "*"));
+}
+
+#[cfg(unix)]
+#[test]
+fn analyze_tools_off_claude() {
+    let run = analyze_with_stand_in("claude", "").unwrap();
+    assert!(has_pair(&run.args, "--tools", ""));
+    assert!(has_pair(&run.args, "--disallowedTools", "*"));
+    assert!(run.args.iter().any(|arg| arg == "--strict-mcp-config"));
+}
+
+#[cfg(unix)]
+#[test]
+fn analyze_tools_off_codex() {
+    let user = r#"arg = "--profile"
+arg = "work"
+env.SAVED_SERVERS = "[{"name":"files"},{"name":"web-1"}]"
+"#;
+    let run = analyze_with_stand_in("codex", user).unwrap();
+    for feature in ["shell_tool", "unified_exec", "view_image"] {
+        assert!(has_pair(&run.args, "--disable", feature), "{feature}");
+    }
+    for setting in [
+        "sandbox_mode=\"read-only\"",
+        "web_search=\"disabled\"",
+        "mcp_servers.files.enabled=false",
+        "mcp_servers.web-1.enabled=false",
+    ] {
+        assert!(has_pair(&run.args, "-c", setting), "{setting}");
+    }
+    assert!(run.args.last().unwrap().contains("send the deck"));
+    // A profile can add servers, so the question has to name it too.
+    assert!(
+        run.server_query.contains("--profile\nwork\n"),
+        "{}",
+        run.server_query
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn analyze_tools_off_stops_when_it_cannot_be_sure() {
+    for (agent, extra, words) in [
+        (
+            "codex",
+            "env.SAVED_SERVERS = \"not a list\"\n",
+            "transcript was not sent",
+        ),
+        (
+            "codex",
+            "env.SAVED_SERVERS = \"[{\"name\":\"a.b\"}]\"\n",
+            "transcript was not sent",
+        ),
+        ("grok", "env.TOO_OLD = \"1\"\n", "Update it"),
+        ("claude", "arg = \"--\"\n", "only `--`"),
+    ] {
+        match analyze_with_stand_in(agent, extra) {
+            Ok(_) => panic!("{agent} ran with {extra}"),
+            Err(error) => assert!(error.contains(words), "{agent}: {error}"),
+        }
+    }
 }

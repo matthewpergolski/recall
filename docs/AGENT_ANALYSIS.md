@@ -14,36 +14,52 @@ Built-in profiles:
 
 | Agent | Command Recall Runs | Expected Output |
 | --- | --- | --- |
-| Grok | `grok -p <prompt> --output-format json` | JSON |
+| Grok | `grok <tools off> -p <prompt> --output-format json` | JSON |
 | Cline | `cline --json --auto-approve false <prompt>` | NDJSON |
-| Codex | `codex exec --json <prompt>` | JSON |
-| Claude | `claude --bare -p <prompt> --output-format json` | JSON |
+| Codex | `codex exec <tools off> --json <prompt>` | JSON |
+| Claude | `claude --bare <tools off> -p <prompt> --output-format json` | JSON |
 | OpenCode | `opencode run --format json --pure --title Recall analysis <prompt>` | NDJSON events |
 | Pi | `pi --mode json --no-session --no-tools <prompt>` | NDJSON events |
 
-A configured `arg` list is inserted into the command above. See [Launch flags, wrapper, and environment](#launch-flags-wrapper-and-environment).
+`<tools off>` stands for the settings in [Tools During Analysis](#tools-during-analysis). A configured `arg` list is inserted into the command above. See [Launch flags, wrapper, and environment](#launch-flags-wrapper-and-environment).
 
 ## Tools During Analysis
 
-The prompt already holds the transcript, so analysis needs no tools. Someone on a call could say words that steer an agent. `recall analyze`, including auto-analysis from the TUI, therefore starts three agents with their tools off:
+The prompt already holds the transcript, so analysis needs no tools. Someone on a call could say words that steer an agent. `recall analyze`, including auto-analysis from the TUI, therefore starts every agent so that it cannot run a command, read another file, or change a file:
 
 | Agent | What Recall sets | Effect |
 | --- | --- | --- |
+| Grok | `--deny "*"`, and `--tools` and `--disallowed-tools` lists that leave nothing | No tool is offered, and every call is refused. |
 | Cline | `--auto-approve false` | The model still sees Cline's tools, and each call is refused. |
+| Codex | `--disable` for the shell, image, app, plugin, browser, and subagent tools; web search off; each MCP server off; a read-only sandbox that never asks | No tool can run a command or read a file. The patch tool stays, and the sandbox refuses its writes. |
+| Claude | `--tools ""`, `--disallowedTools "*"`, `--strict-mcp-config` | No tool is offered. |
 | OpenCode | `OPENCODE_CONFIG_CONTENT`, for the run only | Every tool is denied. |
 | Pi | `--no-tools` | No tool is offered. |
 
-Post-call chat does not get these settings.
+Permissions that you saved for these agents do not turn the tools back on. The model that you chose stays. Post-call chat does not get these settings.
 
-Grok, Codex, and Claude are not protected. Recall starts them with their tools on, so words said on a call could make them run a command. Each one ran a shell command that a local stand-in model asked for, with no settings saved (Grok 1.0.122, Codex 0.180.0, Claude Code 2.1.358). All three read a file that way. Grok also created a file. Codex's own sandbox and Claude's own approval check refused to create one. Your saved settings for these agents can allow more.
+If an agent does not know one of these flags, it stops with an error and Recall does not try again without it. Update the agent then. Tried with Grok 1.0.122, Codex 0.180.0, Claude Code 2.1.358, OpenCode 1.19.6, Cline 3.0.77, and Pi 0.74.2 and 1.12.0.
+
+What stays possible:
+
+- Codex can still call a few tools of its own that touch no file of yours, such as a clock or a wait. A patch that it may not write can still tell the model whether a file holds text that the model guessed.
+- Settings managed by your organization can override all of this.
 
 Your own `arg` lines can turn tools back on:
 
+- Grok and Claude: none that we found.
+- Codex: `--sandbox` with a mode that can write, and `--dangerously-bypass-approvals-and-sandbox`, let it change files. `--remote` and `--cloud` use a server that does not get Recall's settings. With `--ignore-user-config`, an MCP server that you add with `-c` stays on.
 - Cline: `--yolo` (`-y`) or `--zen` (`-z`). Your `--auto-approve true` does not, because Recall's `false` comes after it.
 - Pi: `--tools` (`-t`) turns on the tools it names.
 - OpenCode: `--command` runs any ``!`...` `` shell line in the text it is given, whatever the rules say, so a transcript or note that holds one runs it. `--attach` uses a server that does not get Recall's setting, so that server's own rules apply. `--dir` points OpenCode at another folder, where Recall does not look for agents, so an allow rule on one of those agents applies.
 
-OpenCode runs the agent it would have run anyway, so the model and the prompt that you saved on it still apply. Recall first reads your settings with `opencode debug config --pure`, then denies every tool on each agent in them, so your saved allow rules lose. If that command fails, takes longer than 60 seconds, prints more than 16 MB, or prints anything besides the settings, analysis stops and the transcript is not sent. The error does not repeat what it printed. A `command` wrapper therefore has to pass `debug config --pure` through and print nothing of its own. If `OPENCODE_CONFIG_CONTENT` is already set, by an `env.` line or by your shell, Recall keeps its other settings and replaces the `permission` entries. A value that is not a plain JSON object stops the launch with an error. Settings managed by your organization can override all of this. These settings are written for OpenCode 1.x. OpenCode 2 does not accept `--pure`, so analysis with it stops with an error and the transcript is not sent (seen with 2.7.0).
+An `arg` line that is only `--` stops the launch. Your `command` and `env` lines can change what runs: a wrapper has to pass Recall's arguments on unchanged.
+
+**Codex.** Recall first asks for your MCP servers with `codex mcp list --json`, with your `-c`, `--profile`, and `--cd` lines. A `command` wrapper has to pass that through and print nothing of its own.
+
+**OpenCode.** It runs the agent it would have run anyway, so the model and the prompt that you saved on it still apply. Recall first reads your settings with `opencode debug config --pure`, then denies every tool on each agent in them, so your saved allow rules lose. A `command` wrapper has to pass that through and print nothing of its own. If `OPENCODE_CONFIG_CONTENT` is already set, by an `env.` line or by your shell, Recall keeps its other settings and replaces the `permission` entries. A value that is not a plain JSON object stops the launch with an error. OpenCode 2 does not accept `--pure`, so analysis with it stops with an error.
+
+If one of those two questions fails, takes longer than 60 seconds, prints more than 16 MB, or prints anything besides the answer, analysis stops and the transcript is not sent. The error does not repeat what was printed.
 
 Check what is available on your machine:
 

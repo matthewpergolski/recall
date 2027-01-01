@@ -17,7 +17,7 @@ use crate::citations::{
     format_time, note_lines, parse_time, timed_lines, trace, trace_note, NoteLine, Quote, Source,
     TranscriptLine,
 };
-use crate::opencode_tools_off::deny_opencode_tools;
+use crate::opencode_tools_off::{deny_opencode_tools, printed_within, SETTINGS_TIME_LIMIT};
 use crate::session::{
     analysis_dir, markers_path, metadata_path, notes_path, read_session_title,
     resolve_named_or_latest, session_entries, unique_session_path,
@@ -446,8 +446,8 @@ fn prepare_chat_command_with(
 }
 
 /// Analysis command for `agent`. `{prompt}` and `{transcript}` are substituted
-/// only in the built-in profile arguments. Cline and pi start with their tools
-/// off here. OpenCode's are turned off when it runs: see `capture_agent_output`.
+/// only in the built-in profile arguments, which also turn the tools off.
+/// OpenCode and Codex need more when they run: see `capture_agent_output`.
 pub fn prepare_analysis_command(
     agent: &str,
     launch: &AgentLaunchConfig,
@@ -495,7 +495,20 @@ fn agent_profile(agent: &str) -> Option<AgentProfile> {
     match agent {
         "grok" => Some(AgentProfile {
             command: "grok",
-            args: &["-p", "{prompt}", "--output-format", "json"],
+            // The deny rule refuses every call, whatever else is allowed. The
+            // lists keep the tools out of the model's sight.
+            args: &[
+                "--tools",
+                "todo_write",
+                "--disallowed-tools",
+                "todo_write,search_tool,use_tool",
+                "--deny",
+                "*",
+                "-p",
+                "{prompt}",
+                "--output-format",
+                "json",
+            ],
             raw_output_file: "agent-raw-output.json",
         }),
         "cline" => Some(AgentProfile {
@@ -505,12 +518,55 @@ fn agent_profile(agent: &str) -> Option<AgentProfile> {
         }),
         "codex" => Some(AgentProfile {
             command: "codex",
-            args: &["exec", "--json", "{prompt}"],
+            // Codex has no switch for all tools. Its patch tool stays, so the
+            // sandbox has to refuse every write.
+            args: &[
+                "exec",
+                "--disable",
+                "shell_tool",
+                "--disable",
+                "unified_exec",
+                "--disable",
+                "view_image",
+                "--disable",
+                "apps",
+                "--disable",
+                "plugins",
+                "--disable",
+                "multi_agent",
+                "--disable",
+                "image_generation",
+                "--disable",
+                "browser_use",
+                "--disable",
+                "computer_use",
+                "-c",
+                "agents.enabled=false",
+                "-c",
+                "web_search=\"disabled\"",
+                "-c",
+                "sandbox_mode=\"read-only\"",
+                "-c",
+                "approval_policy=\"never\"",
+                "--json",
+                "{prompt}",
+            ],
             raw_output_file: "agent-raw-output.json",
         }),
         "claude" => Some(AgentProfile {
             command: "claude",
-            args: &["--bare", "-p", "{prompt}", "--output-format", "json"],
+            args: &[
+                "--bare",
+                "--tools",
+                "",
+                "--strict-mcp-config",
+                "--disallowedTools",
+                "*",
+                "-p",
+                "{prompt}",
+                "--output-format",
+                "json",
+            ],
             raw_output_file: "agent-raw-output.json",
         }),
         "opencode" => Some(AgentProfile {
@@ -570,8 +626,17 @@ fn capture_agent_output(
             missing_program_message(&prepared.program),
         ));
     }
-    if agent == "opencode" {
-        deny_opencode_tools(&mut prepared, lookup).map_err(io::Error::other)?;
+    // Everything after a bare `--` is text, so Recall's own flags would be too.
+    if prepared.args.iter().any(|arg| arg == "--") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{agent}: remove the `arg` line that is only `--`. It would switch off the flags that turn the tools off. The transcript was not sent."),
+        ));
+    }
+    match agent {
+        "opencode" => deny_opencode_tools(&mut prepared, lookup).map_err(io::Error::other)?,
+        "codex" => turn_off_codex_servers(&mut prepared).map_err(io::Error::other)?,
+        _ => {}
     }
     let output = command_from_prepared(&prepared)
         .stdin(Stdio::null())
@@ -581,8 +646,13 @@ fn capture_agent_output(
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
+        let refused_flag = if output.stdout.is_empty() && names_an_unknown_flag(&stderr) {
+            "\nIt did not accept a setting it was started with, so nothing was sent. Recall turns its tools off and does not run it without that. Update it, or check your own `arg` lines."
+        } else {
+            ""
+        };
         return Err(io::Error::other(format!(
-            "{} exited with status {}: {}",
+            "{} exited with status {}: {}{refused_flag}",
             prepared.program,
             output.status,
             stderr.trim()
@@ -590,6 +660,87 @@ fn capture_agent_output(
     }
 
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
+}
+
+fn names_an_unknown_flag(stderr: &str) -> bool {
+    stderr.lines().any(|line| {
+        let line = line.trim().to_ascii_lowercase();
+        line.starts_with("error")
+            && [
+                "unknown option",
+                "unexpected argument",
+                "unknown feature flag",
+            ]
+            .iter()
+            .any(|words| line.contains(words))
+    })
+}
+
+/// Turns off each MCP server in the Codex settings. Codex has no switch for
+/// all of them, so their names come from Codex itself, asked with the same
+/// profile, folder, and `-c` lines.
+fn turn_off_codex_servers(prepared: &mut PreparedCommand) -> Result<(), String> {
+    // Codex then loads no saved server, and refuses a setting for one.
+    if prepared
+        .args
+        .iter()
+        .any(|arg| arg == "--ignore-user-config")
+    {
+        return Ok(());
+    }
+    let mut args = Vec::new();
+    let mut given = prepared.args.iter();
+    while let Some(arg) = given.next() {
+        if ["-c", "--config", "-p", "--profile", "-C", "--cd"].contains(&arg.as_str()) {
+            args.push(arg.clone());
+            args.extend(given.next().cloned());
+        } else if ["--config=", "--profile=", "--cd="]
+            .iter()
+            .any(|flag| arg.starts_with(flag))
+        {
+            args.push(arg.clone());
+        }
+    }
+    args.extend(["mcp", "list", "--json"].map(String::from));
+    let query = PreparedCommand {
+        program: prepared.program.clone(),
+        args,
+        env: prepared.env.clone(),
+    };
+    let names = printed_within(command_from_prepared(&query), SETTINGS_TIME_LIMIT)
+        .and_then(|printed| codex_server_names(&printed))
+        .ok_or_else(|| {
+            format!(
+                "codex: `{} mcp list --json` did not print a list that Recall can read, so Recall cannot turn the MCP servers off. The transcript was not sent.",
+                prepared.program
+            )
+        })?;
+    // The prompt stays last.
+    let prompt = prepared.args.pop();
+    for name in names {
+        prepared.args.push("-c".to_string());
+        prepared
+            .args
+            .push(format!("mcp_servers.{name}.enabled=false"));
+    }
+    prepared.args.extend(prompt);
+    Ok(())
+}
+
+/// `None` also for a name that cannot be written in a `-c` setting.
+fn codex_server_names(printed: &[u8]) -> Option<Vec<String>> {
+    let servers: Vec<Value> = serde_json::from_slice(printed).ok()?;
+    servers
+        .iter()
+        .map(|server| {
+            let name = server["name"].as_str()?;
+            let plain = !name.is_empty()
+                && name
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-');
+            plain.then(|| name.to_string())
+        })
+        .collect()
 }
 
 /// The transcript as the agent is given it: without the list of mic lines
@@ -819,7 +970,9 @@ fn find_meeting_result_inner(value: &Value, depth: usize) -> Option<Value> {
         }
     }
 
-    for key in ["result", "content", "message", "part", "output", "response"] {
+    for key in [
+        "result", "content", "message", "part", "output", "response", "item",
+    ] {
         if let Some(nested) = value.get(key) {
             if let Some(found) = find_meeting_result_inner(nested, depth + 1) {
                 return Some(found);
@@ -1555,24 +1708,69 @@ mod tests {
         prepared.unwrap().argv()
     }
 
+    fn codex_argv(user: &[&'static str]) -> Vec<&'static str> {
+        let mut argv = vec!["codex", "exec"];
+        argv.extend(user);
+        for feature in [
+            "shell_tool",
+            "unified_exec",
+            "view_image",
+            "apps",
+            "plugins",
+            "multi_agent",
+            "image_generation",
+            "browser_use",
+            "computer_use",
+        ] {
+            argv.extend(["--disable", feature]);
+        }
+        for setting in [
+            "agents.enabled=false",
+            "web_search=\"disabled\"",
+            "sandbox_mode=\"read-only\"",
+            "approval_policy=\"never\"",
+        ] {
+            argv.extend(["-c", setting]);
+        }
+        argv.extend(["--json", "PROMPT"]);
+        argv
+    }
+
     #[test]
     fn bare_launch_matches_today_analysis_and_chat_argv() {
         let launch = super::AgentLaunchConfig::default();
         let analysis = [
             (
                 "grok",
-                vec!["grok", "-p", "PROMPT", "--output-format", "json"],
+                vec![
+                    "grok",
+                    "--tools",
+                    "todo_write",
+                    "--disallowed-tools",
+                    "todo_write,search_tool,use_tool",
+                    "--deny",
+                    "*",
+                    "-p",
+                    "PROMPT",
+                    "--output-format",
+                    "json",
+                ],
             ),
             (
                 "cline",
                 vec!["cline", "--json", "--auto-approve", "false", "PROMPT"],
             ),
-            ("codex", vec!["codex", "exec", "--json", "PROMPT"]),
+            ("codex", codex_argv(&[])),
             (
                 "claude",
                 vec![
                     "claude",
                     "--bare",
+                    "--tools",
+                    "",
+                    "--strict-mcp-config",
+                    "--disallowedTools",
+                    "*",
                     "-p",
                     "PROMPT",
                     "--output-format",
@@ -1681,6 +1879,12 @@ mod tests {
                     "grok",
                     "--model",
                     "sonnet",
+                    "--tools",
+                    "todo_write",
+                    "--disallowed-tools",
+                    "todo_write,search_tool,use_tool",
+                    "--deny",
+                    "*",
                     "-p",
                     "PROMPT",
                     "--output-format",
@@ -1699,10 +1903,7 @@ mod tests {
                     "PROMPT",
                 ],
             ),
-            (
-                "codex",
-                vec!["codex", "exec", "--model", "sonnet", "--json", "PROMPT"],
-            ),
+            ("codex", codex_argv(&["--model", "sonnet"])),
             (
                 "claude",
                 vec![
@@ -1710,6 +1911,11 @@ mod tests {
                     "--model",
                     "sonnet",
                     "--bare",
+                    "--tools",
+                    "",
+                    "--strict-mcp-config",
+                    "--disallowedTools",
+                    "*",
                     "-p",
                     "PROMPT",
                     "--output-format",
@@ -1753,6 +1959,11 @@ mod tests {
             "--no-session",
             "--no-tools",
             "--auto-approve",
+            "--tools",
+            "--deny",
+            "--disable",
+            "-c",
+            "--disallowedTools",
             "--format",
             "--pure",
             "exec",
@@ -1792,6 +2003,11 @@ mod tests {
                 "--model",
                 "sonnet",
                 "--bare",
+                "--tools",
+                "",
+                "--strict-mcp-config",
+                "--disallowedTools",
+                "*",
                 "-p",
                 "PROMPT",
                 "--output-format",
@@ -1954,6 +2170,15 @@ mod tests {
         let text = error.to_string();
         assert!(text.contains("/no/such/recall-missing-wrapper"), "{text}");
         assert!(!text.contains("os error"), "{text}");
+    }
+
+    #[test]
+    fn extracts_the_answer_from_codex_events() {
+        let output = r#"{"type":"turn.started"}
+{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"{\"summary\":\"Done\",\"decisions\":[],\"action_items\":[],\"questions\":[],\"followups\":[]}"}}
+{"type":"turn.completed","usage":{"input_tokens":2}}"#;
+        let result = extract_agent_result_json(output).expect("the answer");
+        assert_eq!(result["summary"], "Done");
     }
 
     #[test]

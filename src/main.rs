@@ -163,7 +163,7 @@ ANALYZE OPTIONS:
     --storage <path>                      Storage directory for latest lookup
     --generation <n>                      Publish only if this take is still current
     --dry-run                             Write analysis prompt without running agent
-    cline, opencode, and pi analyze with their tools off
+    Agents analyze with their tools off: see docs/AGENT_ANALYSIS.md
 
 CHAT OPTIONS:
     recall chat latest [options]
