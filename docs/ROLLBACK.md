@@ -10,7 +10,7 @@ Run this in the Recall checkout:
 uv run scripts/versions.py
 ```
 
-It prints every released version, newest first, with its commit and date. It marks the version that is installed and the one that is checked out. A version is a commit on `origin/main` that changed `version` in `Cargo.toml`. A release can bring several commits with one version. The script then names the first of them, so the later changes of that version are missing at that commit. Recall has no tags or GitHub releases yet.
+It prints every released version, newest first, with its commit and date. It marks the version that is installed and the one that is checked out. A version can cover several commits on `origin/main`. The script names the last commit that has that `version` in `Cargo.toml`, so going back to it includes every change of that version. Recall has no tags or GitHub releases yet.
 
 ## Get the commands for one version
 
