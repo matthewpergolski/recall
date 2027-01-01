@@ -39,9 +39,9 @@ Your own `arg` lines can turn tools back on:
 
 - Cline: `--yolo` (`-y`) or `--zen` (`-z`). Your `--auto-approve true` does not, because Recall's `false` comes after it.
 - Pi: `--tools` (`-t`) turns on the tools it names.
-- OpenCode: `--agent` runs your agent in place of Recall's, and that agent's allow rules apply.
+- OpenCode: `--command` runs any ``!`...` `` shell line in the text it is given, whatever the rules say, so a transcript or note that holds one runs it. `--attach` uses a server that does not get Recall's setting, so that server's own rules apply. `--dir` points OpenCode at another folder, where Recall does not look for agents, so an allow rule on one of those agents applies.
 
-For OpenCode, Recall runs an agent named `recall-analysis` that denies everything, so allow rules saved in your OpenCode settings do not apply. A model or prompt that you saved on another agent, such as `build`, does not apply either. If `OPENCODE_CONFIG_CONTENT` is already set, by an `env.` line or by your shell, Recall keeps its other settings and replaces `permission`, `default_agent`, and `agent.recall-analysis`. A value that is not a plain JSON object stops the launch with an error. These settings are written for OpenCode 1.x. OpenCode 2 has not been tried.
+OpenCode runs the agent it would have run anyway, so the model and the prompt that you saved on it still apply. Recall first reads your settings with `opencode debug config`, then denies every tool on each agent in them, so your saved allow rules lose. If that command does not print the settings, analysis stops and the transcript is not sent. A `command` wrapper therefore has to pass `debug config` through. If `OPENCODE_CONFIG_CONTENT` is already set, by an `env.` line or by your shell, Recall keeps its other settings and replaces the `permission` entries. A value that is not a plain JSON object stops the launch with an error. Settings managed by your organization can override all of this. These settings are written for OpenCode 1.x. OpenCode 2 has not been tried.
 
 Check what is available on your machine:
 

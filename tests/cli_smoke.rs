@@ -757,8 +757,10 @@ struct StandInRun {
 
 /// Runs `recall analyze` with a stand-in for `agent`, set up through
 /// `[analysis.<agent>]` with one user flag, one user variable, and `extra`.
+/// The stand-in also answers OpenCode's `debug config` with `$SAVED_SETTINGS`.
+/// A failed analysis returns its output, once it is known the agent never ran.
 #[cfg(unix)]
-fn analyze_with_stand_in(agent: &str, extra: &str) -> StandInRun {
+fn analyze_with_stand_in(agent: &str, extra: &str) -> Result<StandInRun, String> {
     use std::os::unix::fs::PermissionsExt;
 
     let root = unique_storage(&format!("tools-off-{agent}"));
@@ -776,6 +778,7 @@ fn analyze_with_stand_in(agent: &str, extra: &str) -> StandInRun {
     fs::write(
         &stand_in,
         r#"#!/bin/sh
+if [ "$1" = debug ]; then printf '%s' "$SAVED_SETTINGS"; exit; fi
 printf '%s\0' "$@" >"$RECORD_DIR/args"
 printf '%s' "$OPENCODE_CONFIG_CONTENT" >"$RECORD_DIR/opencode-config"
 echo '{"summary":"Done","decisions":[],"action_items":[],"questions":[],"followups":[]}'
@@ -803,7 +806,11 @@ echo '{"summary":"Done","decisions":[],"action_items":[],"questions":[],"followu
         .args(["--agent", agent])
         .output()
         .expect("failed to run recall analyze");
-    assert!(output.status.success(), "{}", output_text(&output));
+    if !output.status.success() {
+        assert!(!root.join("args").exists(), "the agent ran");
+        let _ = fs::remove_dir_all(root);
+        return Err(output_text(&output));
+    }
     assert!(session.join("meeting.md").is_file());
 
     let args = fs::read_to_string(root.join("args")).unwrap();
@@ -813,13 +820,13 @@ echo '{"summary":"Done","decisions":[],"action_items":[],"questions":[],"followu
     };
     assert!(run.args.iter().any(|arg| arg == "user-model"), "{agent}");
     let _ = fs::remove_dir_all(root);
-    run
+    Ok(run)
 }
 
 #[cfg(unix)]
 #[test]
 fn analyze_tools_off_cline() {
-    let run = analyze_with_stand_in("cline", "");
+    let run = analyze_with_stand_in("cline", "").unwrap();
     assert!(
         run.args
             .windows(2)
@@ -832,7 +839,7 @@ fn analyze_tools_off_cline() {
 #[cfg(unix)]
 #[test]
 fn analyze_tools_off_pi() {
-    let run = analyze_with_stand_in("pi", "");
+    let run = analyze_with_stand_in("pi", "").unwrap();
     assert!(
         run.args.iter().any(|arg| arg == "--no-tools"),
         "{:?}",
@@ -843,15 +850,27 @@ fn analyze_tools_off_pi() {
 #[cfg(unix)]
 #[test]
 fn analyze_tools_off_opencode() {
-    let user = r#"env.OPENCODE_CONFIG_CONTENT = "{"model":"user/model"}""#;
-    let run = analyze_with_stand_in("opencode", user);
+    let user = r#"env.OPENCODE_CONFIG_CONTENT = "{"model":"user/model"}"
+env.SAVED_SETTINGS = "{"agent":{"mine":{"model":"saved/model"}}}"
+"#;
+    let run = analyze_with_stand_in("opencode", user).unwrap();
     let config: serde_json::Value = serde_json::from_str(&run.opencode_config).unwrap();
-    let deny = serde_json::json!({ "*": "deny" });
+    let deny = serde_json::json!({ "***": "deny" });
     assert_eq!(config["permission"], deny, "{config}");
-    let default_agent = config["default_agent"].as_str().expect("default_agent");
-    assert_eq!(
-        config["agent"][default_agent]["permission"], deny,
-        "{config}"
-    );
+    assert_eq!(config["agent"]["build"]["permission"], deny, "{config}");
+    assert_eq!(config["agent"]["mine"]["permission"], deny, "{config}");
     assert_eq!(config["model"], "user/model", "{config}");
+    // Picking an agent could move the transcript to that agent's model.
+    assert!(config.get("default_agent").is_none(), "{config}");
+}
+
+#[cfg(unix)]
+#[test]
+fn analyze_tools_off_opencode_stops_without_the_saved_settings() {
+    let unreadable = "env.SAVED_SETTINGS = \"warning: not settings\"\n";
+    let error = match analyze_with_stand_in("opencode", unreadable) {
+        Ok(_) => panic!("analysis ran without the saved settings"),
+        Err(error) => error,
+    };
+    assert!(error.contains("transcript was not sent"), "{error}");
 }

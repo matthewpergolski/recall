@@ -446,8 +446,8 @@ fn prepare_chat_command_with(
 }
 
 /// Analysis command for `agent`. `{prompt}` and `{transcript}` are substituted
-/// only in the built-in profile arguments. Cline, OpenCode, and pi start with
-/// their tools off: the prompt already holds everything the analysis needs.
+/// only in the built-in profile arguments. Cline and pi start with their tools
+/// off here. OpenCode's are turned off when it runs: see `capture_agent_output`.
 pub fn prepare_analysis_command(
     agent: &str,
     launch: &AgentLaunchConfig,
@@ -466,18 +466,14 @@ fn prepare_analysis_command_with(
 ) -> Result<PreparedCommand, String> {
     let profile = agent_profile(agent).ok_or_else(|| unknown_agent_message(agent))?;
     let transcript = transcript_path.to_string_lossy();
-    let mut prepared = assemble_launch(
+    assemble_launch(
         agent,
         profile.command,
         profile.args,
         launch,
         &[("{prompt}", prompt), ("{transcript}", transcript.as_ref())],
         lookup,
-    )?;
-    if agent == "opencode" {
-        deny_opencode_tools(&mut prepared.env, lookup)?;
-    }
-    Ok(prepared)
+    )
 }
 
 fn unknown_agent_message(agent: &str) -> String {
@@ -547,7 +543,7 @@ fn run_agent(
 ) -> io::Result<String> {
     let prepared = prepare_analysis_command(agent, launch, prompt, transcript_path)
         .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
-    capture_agent_output(&prepared)
+    capture_agent_output(agent, prepared, &process_env_lookup)
 }
 
 #[cfg(test)]
@@ -560,17 +556,24 @@ fn run_agent_with_lookup(
 ) -> io::Result<String> {
     let prepared = prepare_analysis_command_with(agent, launch, prompt, transcript_path, lookup)
         .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
-    capture_agent_output(&prepared)
+    capture_agent_output(agent, prepared, lookup)
 }
 
-fn capture_agent_output(prepared: &PreparedCommand) -> io::Result<String> {
+fn capture_agent_output(
+    agent: &str,
+    mut prepared: PreparedCommand,
+    lookup: &dyn Fn(&str) -> Result<String, EnvFault>,
+) -> io::Result<String> {
     if !program_is_available(&prepared.program) {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             missing_program_message(&prepared.program),
         ));
     }
-    let output = command_from_prepared(prepared)
+    if agent == "opencode" {
+        deny_opencode_tools(&mut prepared, lookup).map_err(io::Error::other)?;
+    }
+    let output = command_from_prepared(&prepared)
         .stdin(Stdio::null())
         .stderr(Stdio::piped())
         .stdout(Stdio::piped())
