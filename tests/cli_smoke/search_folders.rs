@@ -192,3 +192,30 @@ fn search_all_says_which_folder_holds_the_meetings_it_did_not_show() {
     let heading = format!("Recall sessions in {}", other.display());
     assert!(!found.contains(&heading), "{found}");
 }
+
+#[test]
+fn search_all_reads_a_folder_listed_under_several_paths_once() {
+    let project = Project::new("search-same-folder");
+    same_title(&project.sessions, "202612010900-weekly", 1, "once");
+    let respelled = project.root.join("sessions/../sessions");
+    let link = project.root.join("link");
+    std::os::unix::fs::symlink(&project.sessions, &link).unwrap();
+    let gone = project.root.join("gone");
+    let mut places = vec![respelled.as_path(), &link, &gone];
+    // Where the disk ignores case, as on most Macs, this is the folder too.
+    let other_case = project.root.join("SESSIONS");
+    if other_case.exists() {
+        places.push(&other_case);
+    }
+    project.list_places(&places);
+
+    let found = project.search(&["budget", "--all"]);
+    assert_eq!(found.matches("Budget talk once").count(), 1, "{found}");
+    assert!(
+        found.ends_with(
+            "1 line in 1 meeting. Searched 1 meeting in every folder Recall has used\n\
+             1 place(s) on the list are missing. Run `recall places`.\n"
+        ),
+        "{found}"
+    );
+}

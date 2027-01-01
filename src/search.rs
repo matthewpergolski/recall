@@ -135,6 +135,7 @@ fn run(request: &Request) -> io::Result<()> {
 
 fn search(query: &Query, folders: &[PathBuf]) -> Findings {
     let mut findings = Findings::default();
+    let mut seen = Vec::new();
     for (index, folder) in folders.iter().enumerate() {
         if !folder.is_dir() {
             // The first is the folder asked for, which may have no sessions yet.
@@ -147,6 +148,11 @@ fn search(query: &Query, folders: &[PathBuf]) -> Findings {
         }
         // Full paths, so a result can be opened from anywhere.
         let folder = folder.canonicalize().unwrap_or_else(|_| folder.clone());
+        // The list can hold one folder under two spellings, or as a link to it.
+        if seen.contains(&folder) {
+            continue;
+        }
+        seen.push(folder.clone());
         let sessions = match list_sessions(&folder) {
             Ok(sessions) => sessions,
             Err(error) => {
