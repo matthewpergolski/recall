@@ -737,6 +737,9 @@ pub fn open_path(path: &Path, editor: Option<&str>) -> io::Result<()> {
     }
 }
 
+/// Shown for a session whose metadata holds no title.
+pub const UNTITLED_SESSION: &str = "Recall Session";
+
 pub fn read_session_title(session_path: &Path) -> io::Result<String> {
     let metadata = fs::read_to_string(metadata_path(session_path))?;
     let value = serde_json::from_str::<Value>(&metadata)?;
@@ -745,7 +748,7 @@ pub fn read_session_title(session_path: &Path) -> io::Result<String> {
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|title| !title.is_empty())
-        .unwrap_or("Recall Session")
+        .unwrap_or(UNTITLED_SESSION)
         .to_string())
 }
 
@@ -924,21 +927,34 @@ pub fn find_session_target(
 /// else is looked up by name in storage, the way `--resume` does, and then in
 /// the other places Recall has used.
 pub fn session_from_arg(storage_dir: Option<&Path>, target: &Path) -> io::Result<PathBuf> {
+    let found = look_up_session(storage_dir, target, &crate::places::known_places())?;
+    if let Some(place) = &found.elsewhere {
+        eprintln!("Found in {}", place.display());
+    }
+    Ok(found.path)
+}
+
+/// `session_from_arg` without the note about where the session was found.
+pub fn look_up_session(
+    storage_dir: Option<&Path>,
+    target: &Path,
+    other_places: &[PathBuf],
+) -> io::Result<FoundSession> {
+    let as_given = || FoundSession {
+        path: target.to_path_buf(),
+        elsewhere: None,
+    };
     if target.exists() {
-        return Ok(target.to_path_buf());
+        return Ok(as_given());
     }
     let Some(name) = target.to_str() else {
-        return Ok(target.to_path_buf());
+        return Ok(as_given());
     };
     let storage_dir = match storage_dir {
         Some(storage_dir) => storage_dir.to_path_buf(),
         None => default_storage_dir()?,
     };
-    let found = find_session_target(&storage_dir, name, &crate::places::known_places())?;
-    if let Some(place) = &found.elsewhere {
-        eprintln!("Found in {}", place.display());
-    }
-    Ok(found.path)
+    find_session_target(&storage_dir, name, other_places)
 }
 
 const AMBIGUOUS_SESSIONS_SHOWN: usize = 5;

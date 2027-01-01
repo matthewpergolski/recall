@@ -29,6 +29,7 @@ Recall is usable as a macOS prototype:
 - optional headless agent analysis that produces one complete `meeting.md`
 - typed TUI notes and timestamped markers retained with session internals
 - one-command meeting opening and portable Markdown export
+- word search across past meetings (`recall search`)
 - configurable storage and transcription binary/model paths
 
 Capture has been verified on real calls and on AirPods. Known limits, not missing tests:
@@ -373,6 +374,8 @@ recall --resume
 recall --resume latest
 recall list
 recall list --all
+recall search budget friday
+recall search budget --all
 recall places
 recall show latest
 recall open latest
@@ -415,6 +418,23 @@ swift run recall-capture record-mic --session-dir ../sessions/example --duration
 swift run recall-capture record-audio-tap --session-dir ../sessions/example --duration 5
 swift run recall-capture probe-audio-tap
 ```
+
+## Search
+
+`recall search <words>` finds what was said in past meetings and prints each matching line with its time, its meeting and the meeting's folder.
+
+```sh
+recall search budget friday                    # meetings in this folder
+recall search budget --all                     # every folder Recall has used
+recall search budget --storage ~/work/sessions # another folder
+```
+
+- Every word must be on the same line, in any order and any case. A word matches the start of a word, so `budget` finds "budgets" and `art` does not find "start". Accents count: `jose` does not find "José".
+- It reads each session's title, the spoken and left-out lines of `transcript.md`, and `meeting.md`. Older sessions without `meeting.md` have their separate note files read. Headings, headers and placeholders never match.
+- Meetings are listed newest first, with at most 5 lines per meeting and 20 meetings.
+- The name after each title opens that meeting in other commands, such as `recall open <name>`, run from the same folder. It is the full path when a shorter name would not find it.
+- Lines marked `left out` are mic lines that had no speech under them. They may be a quiet voice.
+- Search only reads. It writes no file, starts no other program and sends nothing. It does not add the folder to `recall places`.
 
 ## Privacy
 
