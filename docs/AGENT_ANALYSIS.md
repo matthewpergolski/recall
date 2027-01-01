@@ -36,13 +36,14 @@ The prompt already holds the transcript, so analysis needs no tools. Someone on 
 | OpenCode | `OPENCODE_CONFIG_CONTENT`, for the run only | Every tool is denied. |
 | Pi | `--no-tools` | No tool is offered. |
 
-Permissions that you saved for these agents do not turn the tools back on. The model that you chose stays. Post-call chat does not get these settings.
+Permissions that you saved for these agents do not turn the tools back on. The model that you chose stays.
 
-If an agent does not know one of these flags, it stops with an error and Recall does not try again without it. Update the agent then. Tried with Grok 1.0.122, Codex 0.180.0, Claude Code 2.1.358, OpenCode 1.19.6, Cline 3.0.77, and Pi 0.74.2 and 1.12.0.
+If an agent does not know one of these flags, it stops with an error and Recall does not try again without it. Update the agent then. Pi has to be 0.68.0 or newer. Recall asks it with `pi --version`, and stops before the transcript is sent when it is older or does not answer. Tried with Grok 1.0.122, Codex 0.180.0, Claude Code 2.1.358, OpenCode 1.19.6, Cline 3.0.77, and Pi 0.74.2 and 1.12.0.
 
 What stays possible:
 
 - Codex can still call a few tools of its own that touch no file of yours, such as a clock or a wait. A patch that it may not write can still tell the model whether a file holds text that the model guessed.
+- Hooks that you saved for an agent still run, and can be given the prompt. A call cannot choose which hooks run.
 - Settings managed by your organization can override all of this.
 
 Your own `arg` lines can turn tools back on:
@@ -209,7 +210,7 @@ env.AWS_BEARER_TOKEN_BEDROCK = "${AWS_BEARER_TOKEN_BEDROCK}"
 
 `command` is optional. When it is set, Recall runs that program instead of the built-in name and still uses that agent's arguments and JSON parser. The value is one path or one name on `PATH`. It is not split on spaces. One `command` line covers analysis and chat. The last line wins.
 
-Each `arg` line is one argument, in file order. Recall inserts those tokens after a leading `exec` or `run`, and before the rest of its own arguments otherwise. Analysis keeps its JSON flags and the [tools-off settings](#tools-during-analysis). Chat uses the same tokens and does not gain those flags. A token equal to `{prompt}` is not replaced. Put a secret in an `env.` line, not in `arg`.
+Each `arg` line is one argument, in file order. Recall inserts those tokens after a leading `exec` or `run`, and before the rest of its own arguments otherwise. Analysis keeps its JSON flags and the [tools-off settings](#tools-during-analysis). Chat uses the same tokens. A token equal to `{prompt}` is not replaced. Put a secret in an `env.` line, not in `arg`.
 
 `env.NAME` sets that variable on the child for analysis and for chat. `$$` is a literal `$`. `$NAME` and `${NAME}` expand from Recall's environment when the agent starts. An unset name fails the launch before the process starts. The error names the variable and does not print its value. A name set to an empty string is passed as empty. Recall does not clear the rest of the environment. `recall analyze --dry-run` does not expand these lines.
 

@@ -59,7 +59,7 @@ fn saved_settings(prepared: &PreparedCommand, time_limit: Duration) -> Result<Va
         args: ["debug", "config", "--pure"].map(String::from).to_vec(),
         env: prepared.env.clone(),
     };
-    printed_within(command_from_prepared(&query), time_limit)
+    printed_within(command_from_prepared(&query), Stdio::null(), time_limit)
         .and_then(|printed| serde_json::from_slice::<Value>(&printed).ok())
         .filter(Value::is_object)
         .ok_or_else(|| {
@@ -72,20 +72,31 @@ fn saved_settings(prepared: &PreparedCommand, time_limit: Duration) -> Result<Va
 
 /// What `command` prints, or `None` when it fails, runs past `time_limit`, or
 /// is cut off at the size limit before it ends.
-pub fn printed_within(mut command: Command, time_limit: Duration) -> Option<Vec<u8>> {
+pub fn printed_within(
+    mut command: Command,
+    errors: Stdio,
+    time_limit: Duration,
+) -> Option<Vec<u8>> {
     let deadline = Instant::now() + time_limit;
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(errors)
         .spawn()
         .ok()?;
     let pipe = child.stdout.take()?;
+    let error_pipe = child.stderr.take();
     let (sender, receiver) = mpsc::channel();
     // Read while it runs: a full pipe would block the child.
     thread::spawn(move || {
         let mut printed = Vec::new();
-        let read = pipe.take(SETTINGS_SIZE_LIMIT).read_to_end(&mut printed);
+        let read = match error_pipe {
+            Some(errors) => pipe
+                .chain(errors)
+                .take(SETTINGS_SIZE_LIMIT)
+                .read_to_end(&mut printed),
+            None => pipe.take(SETTINGS_SIZE_LIMIT).read_to_end(&mut printed),
+        };
         let _ = sender.send(read.map(|_| printed));
     });
     let status = loop {

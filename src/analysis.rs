@@ -337,10 +337,10 @@ pub fn analyze(options: &AnalyzeOptions) -> io::Result<AnalyzeResult> {
     let raw_output_path = debug_dir.join(profile.raw_output_file);
     fs::write(&raw_output_path, &output)?;
 
-    let result_value = extract_agent_result_json(&output).ok_or_else(|| {
+    let result_value = extract_agent_result_json(&options.agent, &output).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidData,
-            "Agent finished, but Recall could not extract the expected JSON result.",
+            "Agent finished, but Recall could not extract the expected JSON result with a summary. meeting.md was not changed.",
         )
     })?;
 
@@ -535,6 +535,10 @@ fn agent_profile(agent: &str) -> Option<AgentProfile> {
                 "--disable",
                 "multi_agent",
                 "--disable",
+                "multi_agent_v2",
+                "--disable",
+                "goals",
+                "--disable",
                 "image_generation",
                 "--disable",
                 "browser_use",
@@ -636,6 +640,7 @@ fn capture_agent_output(
     match agent {
         "opencode" => deny_opencode_tools(&mut prepared, lookup).map_err(io::Error::other)?,
         "codex" => turn_off_codex_servers(&mut prepared).map_err(io::Error::other)?,
+        "pi" => require_pi_with_no_tools(&prepared).map_err(io::Error::other)?,
         _ => {}
     }
     let output = command_from_prepared(&prepared)
@@ -694,7 +699,7 @@ fn turn_off_codex_servers(prepared: &mut PreparedCommand) -> Result<(), String> 
         if ["-c", "--config", "-p", "--profile", "-C", "--cd"].contains(&arg.as_str()) {
             args.push(arg.clone());
             args.extend(given.next().cloned());
-        } else if ["--config=", "--profile=", "--cd="]
+        } else if ["--config=", "--profile=", "--cd=", "-c", "-p", "-C"]
             .iter()
             .any(|flag| arg.starts_with(flag))
         {
@@ -707,7 +712,7 @@ fn turn_off_codex_servers(prepared: &mut PreparedCommand) -> Result<(), String> 
         args,
         env: prepared.env.clone(),
     };
-    let names = printed_within(command_from_prepared(&query), SETTINGS_TIME_LIMIT)
+    let names = printed_within(command_from_prepared(&query), Stdio::null(), SETTINGS_TIME_LIMIT)
         .and_then(|printed| codex_server_names(&printed))
         .ok_or_else(|| {
             format!(
@@ -725,6 +730,50 @@ fn turn_off_codex_servers(prepared: &mut PreparedCommand) -> Result<(), String> 
     }
     prepared.args.extend(prompt);
     Ok(())
+}
+
+/// Before this version `--no-tools` left the tools of extensions on.
+const OLDEST_PI: [u32; 3] = [0, 68, 0];
+
+fn require_pi_with_no_tools(prepared: &PreparedCommand) -> Result<(), String> {
+    let query = PreparedCommand {
+        program: prepared.program.clone(),
+        args: vec!["--version".to_string()],
+        env: prepared.env.clone(),
+    };
+    // Some versions of Pi print it to stderr.
+    let version = printed_within(
+        command_from_prepared(&query),
+        Stdio::piped(),
+        SETTINGS_TIME_LIMIT,
+    )
+    .and_then(|printed| {
+        String::from_utf8_lossy(&printed)
+            .lines()
+            .find_map(version_line)
+    });
+    let [major, minor, patch] = OLDEST_PI;
+    let program = &prepared.program;
+    match version {
+        Some(version) if version >= OLDEST_PI => Ok(()),
+        Some([a, b, c]) => Err(format!(
+            "pi: `{program}` is version {a}.{b}.{c}. Recall needs {major}.{minor}.{patch} or newer, because older versions do not turn every tool off. Update Pi. The transcript was not sent."
+        )),
+        None => Err(format!(
+            "pi: `{program} --version` did not print a version, and Recall needs {major}.{minor}.{patch} or newer. The transcript was not sent."
+        )),
+    }
+}
+
+/// A line that is only a version, such as `0.74.2` or `v0.74.2-beta.1`.
+fn version_line(line: &str) -> Option<[u32; 3]> {
+    let line = line.trim();
+    let numbers = line.strip_prefix('v').unwrap_or(line).split('-').next()?;
+    let parts: Vec<u32> = numbers
+        .split('.')
+        .map(|part| part.parse().ok())
+        .collect::<Option<_>>()?;
+    parts.try_into().ok()
 }
 
 /// `None` also for a name that cannot be written in a `-c` setting.
@@ -870,7 +919,7 @@ If a line fits the conversation around it, keep it.
 Use this schema:
 
 {{
-  "summary": "Concise meeting summary.",
+  "summary": "{EXAMPLE_SUMMARY}",
   "title": "Concise meeting title, 3 to 8 words, no date.",
   "tldr": "Two or three sentences, or at most three short bullets: the outcome and what is needed next.",
   "decisions": [
@@ -927,7 +976,37 @@ Hold insights to the same evidence bar as a decision: every insight needs a time
     ))
 }
 
-fn extract_agent_result_json(output: &str) -> Option<Value> {
+/// The summary in the prompt's example. Some agents print the prompt again,
+/// and the example must not pass for an answer.
+const EXAMPLE_SUMMARY: &str = "Concise meeting summary.";
+
+fn extract_agent_result_json(agent: &str, output: &str) -> Option<Value> {
+    // These agents print one event for each line. Their last message is the
+    // answer: an earlier draft, a thought, or the prompt is not.
+    let is_message: Option<fn(&Value) -> bool> = match agent {
+        "codex" => Some(|event| {
+            let item = &event["item"];
+            item["type"] == "agent_message" || item["item_type"] == "agent_message"
+        }),
+        "pi" => Some(|event| event["message"]["role"] == "assistant"),
+        "opencode" => Some(|event| event["type"] == "text"),
+        _ => None,
+    };
+    if let Some(is_message) = is_message {
+        let events: Vec<Value> = output
+            .lines()
+            .filter_map(|line| serde_json::from_str(line.trim()).ok())
+            .filter(|event: &Value| event.get("type").is_some())
+            .collect();
+        if !events.is_empty() {
+            return events
+                .iter()
+                .rev()
+                .find(|event| is_message(event))
+                .and_then(find_meeting_result);
+        }
+    }
+
     if let Ok(value) = serde_json::from_str::<Value>(output.trim()) {
         if let Some(result) = find_meeting_result(&value) {
             return Some(result);
@@ -1029,11 +1108,10 @@ fn json_from_text(text: &str) -> Option<Value> {
 }
 
 fn looks_like_meeting_result(value: &Value) -> bool {
-    value.is_object()
-        && (value.get("summary").is_some()
-            || value.get("title").is_some()
-            || value.get("action_items").is_some()
-            || value.get("decisions").is_some())
+    value
+        .get("summary")
+        .and_then(Value::as_str)
+        .is_some_and(|summary| !summary.trim().is_empty() && summary != EXAMPLE_SUMMARY)
 }
 
 fn extract_json_object(output: &str) -> Option<&str> {
@@ -1718,6 +1796,8 @@ mod tests {
             "apps",
             "plugins",
             "multi_agent",
+            "multi_agent_v2",
+            "goals",
             "image_generation",
             "browser_use",
             "computer_use",
@@ -1957,13 +2037,6 @@ mod tests {
             "--bare",
             "--mode",
             "--no-session",
-            "--no-tools",
-            "--auto-approve",
-            "--tools",
-            "--deny",
-            "--disable",
-            "-c",
-            "--disallowedTools",
             "--format",
             "--pure",
             "exec",
@@ -2177,13 +2250,14 @@ mod tests {
         let output = r#"{"type":"turn.started"}
 {"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"{\"summary\":\"Done\",\"decisions\":[],\"action_items\":[],\"questions\":[],\"followups\":[]}"}}
 {"type":"turn.completed","usage":{"input_tokens":2}}"#;
-        let result = extract_agent_result_json(output).expect("the answer");
+        let result = extract_agent_result_json("codex", output).expect("the answer");
         assert_eq!(result["summary"], "Done");
     }
 
     #[test]
     fn extracts_direct_agent_json() {
         let value = extract_agent_result_json(
+            "claude",
             r#"{"summary":"Done","decisions":[],"action_items":[],"questions":[],"followups":[]}"#,
         )
         .unwrap();
@@ -2194,6 +2268,7 @@ mod tests {
     #[test]
     fn extracts_ndjson_agent_json() {
         let value = extract_agent_result_json(
+            "cline",
             r#"{"type":"start"}
 {"type":"result","content":"{\"summary\":\"Done\",\"decisions\":[],\"action_items\":[],\"questions\":[],\"followups\":[]}"}"#,
         )
@@ -2205,6 +2280,7 @@ mod tests {
     #[test]
     fn extracts_opencode_text_event_json() {
         let value = extract_agent_result_json(
+            "opencode",
             r#"{"type":"step_start"}
 {"type":"text","timestamp":1,"sessionID":"s1","part":{"type":"text","text":"{\"summary\":\"OpenCode summary\",\"title\":\"Call Notes\",\"decisions\":[],\"action_items\":[],\"questions\":[],\"followups\":[]}"}}"#,
         )
@@ -2217,6 +2293,7 @@ mod tests {
     #[test]
     fn extracts_pi_message_end_json() {
         let value = extract_agent_result_json(
+            "pi",
             r#"{"type":"session","id":"abc"}
 {"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"{\"summary\":\"Pi summary\",\"decisions\":[],\"action_items\":[],\"questions\":[],\"followups\":[]}"}]}}"#,
         )
