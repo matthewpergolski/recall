@@ -799,6 +799,7 @@ echo '{"summary":"Done","decisions":[],"action_items":[],"questions":[],"followu
     .unwrap();
 
     let output = recall()
+        .env("HOME", &root)
         .env("XDG_CONFIG_HOME", &root)
         .env_remove("OPENCODE_CONFIG_CONTENT")
         .arg("analyze")

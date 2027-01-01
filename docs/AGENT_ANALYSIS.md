@@ -33,7 +33,9 @@ The prompt already holds the transcript, so analysis needs no tools. Someone on 
 | OpenCode | `OPENCODE_CONFIG_CONTENT`, for the run only | Every tool is denied. |
 | Pi | `--no-tools` | No tool is offered. |
 
-Post-call chat does not get these settings. Grok, Codex, and Claude start as before.
+Post-call chat does not get these settings.
+
+Grok, Codex, and Claude are not protected. Recall starts them with their tools on, so words said on a call could make them run a command. Each one ran a shell command that a local stand-in model asked for, with no settings saved (Grok 1.0.122, Codex 0.180.0, Claude Code 2.1.358). All three read a file that way. Grok also created a file. Codex's own sandbox and Claude's own approval check refused to create one. Your saved settings for these agents can allow more.
 
 Your own `arg` lines can turn tools back on:
 
@@ -41,7 +43,7 @@ Your own `arg` lines can turn tools back on:
 - Pi: `--tools` (`-t`) turns on the tools it names.
 - OpenCode: `--command` runs any ``!`...` `` shell line in the text it is given, whatever the rules say, so a transcript or note that holds one runs it. `--attach` uses a server that does not get Recall's setting, so that server's own rules apply. `--dir` points OpenCode at another folder, where Recall does not look for agents, so an allow rule on one of those agents applies.
 
-OpenCode runs the agent it would have run anyway, so the model and the prompt that you saved on it still apply. Recall first reads your settings with `opencode debug config`, then denies every tool on each agent in them, so your saved allow rules lose. If that command does not print the settings, analysis stops and the transcript is not sent. A `command` wrapper therefore has to pass `debug config` through. If `OPENCODE_CONFIG_CONTENT` is already set, by an `env.` line or by your shell, Recall keeps its other settings and replaces the `permission` entries. A value that is not a plain JSON object stops the launch with an error. Settings managed by your organization can override all of this. These settings are written for OpenCode 1.x. OpenCode 2 has not been tried.
+OpenCode runs the agent it would have run anyway, so the model and the prompt that you saved on it still apply. Recall first reads your settings with `opencode debug config --pure`, then denies every tool on each agent in them, so your saved allow rules lose. If that command fails, takes longer than 60 seconds, prints more than 16 MB, or prints anything besides the settings, analysis stops and the transcript is not sent. The error does not repeat what it printed. A `command` wrapper therefore has to pass `debug config --pure` through and print nothing of its own. If `OPENCODE_CONFIG_CONTENT` is already set, by an `env.` line or by your shell, Recall keeps its other settings and replaces the `permission` entries. A value that is not a plain JSON object stops the launch with an error. Settings managed by your organization can override all of this. These settings are written for OpenCode 1.x. OpenCode 2 does not accept `--pure`, so analysis with it stops with an error and the transcript is not sent (seen with 2.7.0).
 
 Check what is available on your machine:
 

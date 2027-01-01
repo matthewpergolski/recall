@@ -9,7 +9,11 @@
 //! that the saved settings do not already use, and `***` is such a key. Agent
 //! rules also beat top-level rules, so each agent in the settings gets its own.
 
-use std::process::Stdio;
+use std::io::Read;
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
 
@@ -23,6 +27,9 @@ const MODE_DENY_KEY: &str = "****";
 /// Denied even with nothing saved for them: `OPENCODE_PERMISSION` can allow
 /// tools again at the top level.
 const BUILTIN_AGENTS: [&str; 4] = ["build", "plan", "general", "explore"];
+/// A program that hangs or never stops printing must not hold up analysis.
+const SETTINGS_TIME_LIMIT: Duration = Duration::from_secs(60);
+const SETTINGS_SIZE_LIMIT: u64 = 16 * 1024 * 1024;
 
 /// Adds the rules to the child environment. A value that is already set, by
 /// `[analysis.opencode]` or else inherited, keeps its other settings.
@@ -38,7 +45,7 @@ pub fn deny_opencode_tools(
             Err(EnvFault::NotUnicode) => return Err(unusable_config_message()),
         },
     };
-    let content = tools_off_config(&current, &saved_settings(prepared)?)?;
+    let content = tools_off_config(&current, &saved_settings(prepared, SETTINGS_TIME_LIMIT)?)?;
     prepared.env.retain(|(name, _)| name != CONFIG_ENV);
     prepared.env.push((CONFIG_ENV.to_string(), content));
     Ok(())
@@ -46,25 +53,55 @@ pub fn deny_opencode_tools(
 
 /// The settings OpenCode would run with, read from the same program, folder,
 /// and environment. The output can hold keys, so no error repeats it.
-fn saved_settings(prepared: &PreparedCommand) -> Result<Value, String> {
+fn saved_settings(prepared: &PreparedCommand, time_limit: Duration) -> Result<Value, String> {
     let query = PreparedCommand {
         program: prepared.program.clone(),
         args: ["debug", "config", "--pure"].map(String::from).to_vec(),
         env: prepared.env.clone(),
     };
-    command_from_prepared(&query)
-        .stdin(Stdio::null())
-        .output()
-        .ok()
-        .filter(|output| output.status.success())
-        .and_then(|output| serde_json::from_slice::<Value>(&output.stdout).ok())
+    printed_within(command_from_prepared(&query), time_limit)
+        .and_then(|printed| serde_json::from_slice::<Value>(&printed).ok())
         .filter(Value::is_object)
         .ok_or_else(|| {
             format!(
-                "opencode: `{} debug config` did not print the settings, so Recall cannot turn the tools off. The transcript was not sent.",
+                "opencode: `{} debug config --pure` did not print settings that Recall can read, so Recall cannot turn the tools off. This needs OpenCode 1.x. The transcript was not sent.",
                 prepared.program
             )
         })
+}
+
+/// What `command` prints, or `None` when it fails, runs past `time_limit`, or
+/// is cut off at the size limit before it ends.
+fn printed_within(mut command: Command, time_limit: Duration) -> Option<Vec<u8>> {
+    let deadline = Instant::now() + time_limit;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let pipe = child.stdout.take()?;
+    let (sender, receiver) = mpsc::channel();
+    // Read while it runs: a full pipe would block the child.
+    thread::spawn(move || {
+        let mut printed = Vec::new();
+        let read = pipe.take(SETTINGS_SIZE_LIMIT).read_to_end(&mut printed);
+        let _ = sender.send(read.map(|_| printed));
+    });
+    let status = loop {
+        if let Some(status) = child.try_wait().ok()? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    let left = deadline.saturating_duration_since(Instant::now());
+    let printed = receiver.recv_timeout(left).ok()?.ok()?;
+    status.success().then_some(printed)
 }
 
 fn tools_off_config(current: &str, saved: &Value) -> Result<String, String> {
@@ -124,8 +161,10 @@ fn unusable_config_message() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{tools_off_config, CONFIG_ENV};
+    use super::{saved_settings, tools_off_config, CONFIG_ENV};
+    use crate::agent_launch::PreparedCommand;
     use serde_json::{json, Value};
+    use std::time::{Duration, Instant};
 
     #[test]
     fn analyze_tools_off_covers_saved_agents_and_keeps_their_settings() {
@@ -153,5 +192,53 @@ mod tests {
         let error = tools_off_config("// hunter2", &json!({})).unwrap_err();
         assert!(error.contains(CONFIG_ENV), "{error}");
         assert!(!error.contains("hunter2"), "{error}");
+    }
+
+    /// Runs `script` as the OpenCode program that is asked for its settings.
+    #[cfg(unix)]
+    fn settings_from(script: &str, time_limit: Duration) -> Result<Value, String> {
+        use std::os::unix::fs::PermissionsExt;
+
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let number = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "recall-opencode-settings-{}-{number}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let program = root.join("opencode");
+        std::fs::write(&program, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let prepared = PreparedCommand {
+            program: program.to_string_lossy().into_owned(),
+            args: Vec::new(),
+            env: Vec::new(),
+        };
+        let settings = saved_settings(&prepared, time_limit);
+        let _ = std::fs::remove_dir_all(root);
+        settings
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn analyze_tools_off_does_not_wait_for_settings_that_never_come() {
+        let started = Instant::now();
+        let error = settings_from("exec sleep 15", Duration::from_millis(300)).unwrap_err();
+        assert!(error.contains("transcript was not sent"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn analyze_tools_off_reads_large_settings_up_to_a_limit() {
+        let padded = |bytes: u32| {
+            settings_from(
+                &format!("head -c {bytes} /dev/zero | tr '\\0' ' '; echo '{{\"model\":\"a/b\"}}'"),
+                Duration::from_secs(60),
+            )
+        };
+        assert_eq!(padded(1_000_000).unwrap()["model"], "a/b");
+        let error = padded(20_000_000).unwrap_err();
+        assert!(error.contains("transcript was not sent"), "{error}");
     }
 }
