@@ -47,7 +47,7 @@ pub struct FileRecord {
     /// The run that gave this file to the recognizer, and the check value of
     /// what it heard. None when no run did.
     pub heard: Option<Heard>,
-    /// At least one line of the transcript lies wholly in this file.
+    /// At least one line of the transcript belongs to this file.
     pub has_words: bool,
     /// Every sample is zero, so there are no words to find.
     pub is_silent: bool,

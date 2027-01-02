@@ -86,7 +86,7 @@ When a take has no audio and no lines, the transcription says so.
 **When an audio file is deleted.** With `keep_audio = false`, and once you have left the session, a file goes only when all of this is true:
 
 - `ffmpeg` read it to its end without an error, and it is as long as it says.
-- At least one line lies wholly in it, or every sample of every channel is zero.
+- At least one line belongs to it, or every sample of every channel is zero. A line belongs to the file that has the middle of it.
 - Every word the recognizer gave for its track has a usable time.
 - The words are in the history, unchanged, and the new transcript is safely on disk.
 - The file did not change since Recall read it.
@@ -102,7 +102,7 @@ When a transcription fails or is stopped, the old transcript or the new one is i
 Limits:
 
 - The raw tracks and the combined timeline in `.recall/transcription/`, and the count of suppressed mic lines, cover only the audio that was read last.
-- A line that runs over the edge of two files counts for neither.
+- When a line runs over the edge of two files and the second one is read again later, a few words can appear twice.
 - A file without words is read again each time. If its words come later, they go to its place in the transcript.
 - On a disk that cannot lock files, such as some network disks, Recall deletes no audio.
 - A session folder that two Macs keep in sync through a cloud service is not protected.

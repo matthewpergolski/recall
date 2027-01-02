@@ -51,7 +51,7 @@ fn remove(file: &Path) -> io::Result<()> {
 /// Why an audio file may not go. None when all of this holds:
 /// - the transcript in place was made from it, or carries its lines
 /// - it was decoded to its end, and its track has no line with a bad time
-/// - a line lies wholly in it, or every sample in it is zero
+/// - a line belongs to it, or every sample in it is zero
 /// - what the recognizer gave for it is in the history, unchanged
 /// - for a joined copy: each file in it may go, or is still there
 fn reason_to_stay(
@@ -108,10 +108,14 @@ pub fn remove_transcribed_audio(session: &Path, lock: &SessionLock) -> io::Resul
         .iter()
         .map(|path| file_check(path))
         .collect::<io::Result<Vec<_>>>()?;
-    for (path, check) in files.iter().zip(&checks) {
+    for (index, (path, check)) in files.iter().zip(&checks).enumerate() {
         let name = name_of(path);
-        let reason = for_all
-            .or_else(|| reason_to_stay(session, transcript.record.as_ref()?, check, &checks));
+        // `mic.m4a` is a plain copy when the track has one file.
+        let is_plain_copy = is_alias(path) && checks[index + 1..].contains(check);
+        let reason = for_all.or_else(|| {
+            let record = transcript.record.as_ref()?;
+            reason_to_stay(session, record, check, &checks).filter(|_| !is_plain_copy)
+        });
         match reason {
             Some(reason) => removal.stays.push((name, reason.to_string())),
             None => match remove_if_unchanged(path, check) {
@@ -159,13 +163,12 @@ fn audio_files(session: &Path) -> io::Result<Vec<PathBuf>> {
     files.retain(|path| {
         !is_side_file(path) && path.is_file() && path.extension().is_some_and(|ext| ext == "m4a")
     });
-    files.sort_by_key(|path| {
-        (
-            !["mic.m4a", "call.m4a"].contains(&&*name_of(path)),
-            name_of(path),
-        )
-    });
+    files.sort_by_key(|path| (!is_alias(path), name_of(path)));
     Ok(files)
+}
+
+fn is_alias(path: &Path) -> bool {
+    ["mic.m4a", "call.m4a"].contains(&&*name_of(path))
 }
 
 fn files_in(folder: &Path) -> io::Result<Vec<PathBuf>> {

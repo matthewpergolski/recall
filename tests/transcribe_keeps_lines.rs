@@ -590,7 +590,7 @@ fn transcribe_keeps_lines_when_the_recognizer_hears_nothing() {
     take(&session, 1, &["~"], &[]);
     let output = session.transcribe_command().output().unwrap();
     assert!(output.status.success(), "{}", output_text(&output));
-    assert!(session.audio_files().contains(&"mic-001.m4a".to_string()));
+    assert_eq!(session.audio_files(), ["mic-001.m4a"]);
     assert!(
         output_text(&output).contains("mic-001.m4a"),
         "{}",

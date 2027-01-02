@@ -232,6 +232,12 @@ struct TranscriptSegment {
     text: String,
 }
 
+impl TranscriptSegment {
+    fn middle_ms(&self) -> u64 {
+        self.start_ms.midpoint(self.end_ms)
+    }
+}
+
 #[derive(Debug, Clone)]
 struct AudioChunk {
     wav_path: PathBuf,
@@ -888,6 +894,7 @@ where
         }
     }
 
+    let is_adding = kept.is_some();
     let kept = kept.unwrap_or_default();
     let dropped_as_bleed = clean_conversation_segments(&segments, &mic_audio).bleed;
     let timeline_note = timeline.note(&segments, dropped_as_bleed);
@@ -969,12 +976,19 @@ where
         &stages,
         started.elapsed(),
     )?;
-    notes.extend(refresh_published_aliases(
-        &session_path,
-        &mut track_results,
-        &record,
-        &there,
-    ));
+    if is_adding {
+        // What was read is only the new part of each track.
+        for result in &mut track_results {
+            result.audio_path = audio_dir(&session_path);
+        }
+    } else {
+        notes.extend(refresh_published_aliases(
+            &session_path,
+            &mut track_results,
+            &record,
+            &there,
+        ));
+    }
     if options.keep_wav {
         keep_wav_chunks(&session_path, &run, &track_results)?;
     }
@@ -1242,9 +1256,9 @@ impl TimelinePlan {
         read_whole: &[(Track, bool)],
         heard: &Heard,
     ) -> Vec<FileRecord> {
-        let files = self.files.iter().zip(parts).zip(shifts_ms);
+        let files = self.files.iter().zip(parts).zip(shifts_ms).enumerate();
         files
-            .map(|((file, part), shift_ms)| {
+            .map(|(index, ((file, part), shift_ms))| {
                 let track = part.found.track;
                 let read = read_whole.iter().find(|(read, _)| *read == track);
                 FileRecord {
@@ -1255,7 +1269,7 @@ impl TimelinePlan {
                         .start_ms
                         .and_then(|ms| ms.checked_add_signed(*shift_ms)),
                     heard: read.map(|_| heard.clone()),
-                    has_words: self.has_words(file, segments),
+                    has_words: self.has_words(index, segments),
                     is_silent: part.decoded.is_silent,
                     is_whole: part.decoded.is_whole && read.is_some_and(|(_, is_whole)| *is_whole),
                 }
@@ -1263,22 +1277,21 @@ impl TimelinePlan {
             .collect()
     }
 
-    /// True when a line lies wholly in this file. A line over the edge of two
-    /// files may have its words from the other one.
-    fn has_words(&self, file: &AudioFile, segments: &[TranscriptSegment]) -> bool {
-        let mut on_track = self.files.iter().filter(|other| other.track == file.track);
-        let is_first = on_track.next() == Some(file);
-        let is_last = on_track.next_back().is_none_or(|last| last == file);
+    /// True when a line with words belongs to this file, and not to the pause
+    /// after it.
+    fn has_words(&self, index: usize, segments: &[TranscriptSegment]) -> bool {
+        let file = &self.files[index];
+        let is_last = !self.files[index + 1..]
+            .iter()
+            .any(|later| later.track == file.track);
         segments
             .iter()
-            .filter(|line| line.track == file.track && has_spoken_words(&line.text))
-            .any(|line| {
-                (is_first || file.start_ms.is_some_and(|start| line.start_ms >= start))
-                    && (is_last || file.end_ms.is_some_and(|end| line.end_ms <= end))
-            })
+            .filter(|line| has_spoken_words(&line.text) && self.file_of(line) == Some(index))
+            .any(|line| is_last || file.end_ms.is_some_and(|end| line.middle_ms() < end))
     }
 
-    /// The audio file a line begins in.
+    /// The audio file with the middle of a line. Recognizers can start a line
+    /// some milliseconds before its file begins.
     fn file_of(&self, segment: &TranscriptSegment) -> Option<usize> {
         let on_track = || {
             self.files
@@ -1287,7 +1300,7 @@ impl TimelinePlan {
                 .filter(|(_, file)| file.track == segment.track && file.start_ms.is_some())
         };
         on_track()
-            .take_while(|(_, file)| file.start_ms <= Some(segment.start_ms))
+            .take_while(|(_, file)| file.start_ms <= Some(segment.middle_ms()))
             .last()
             .or_else(|| on_track().next())
             .map(|(index, _)| index)
@@ -4081,7 +4094,7 @@ mod tests {
     }
 
     #[test]
-    fn a_line_over_the_edge_of_two_files_is_in_neither() {
+    fn a_line_belongs_to_the_file_with_the_middle_of_it() {
         use crate::kept_transcript::AudioFile;
         let file = |name: &str, start_ms, end_ms| AudioFile {
             name: name.to_string(),
@@ -4091,27 +4104,24 @@ mod tests {
             start_ms: Some(start_ms),
             end_ms: Some(end_ms),
         };
+        // Two seconds were lost between the second file and the third.
         let plan = super::TimelinePlan {
-            files: vec![file("a", 0, 5_000), file("b", 5_000, 9_000)],
+            files: vec![
+                file("a", 0, 5_000),
+                file("b", 5_000, 9_000),
+                file("c", 11_000, 15_000),
+            ],
             ..Default::default()
         };
-        let both = |line: TranscriptSegment| {
-            let files = plan.files.iter();
-            files
-                .map(|file| plan.has_words(file, std::slice::from_ref(&line)))
-                .collect::<Vec<_>>()
+        let with_words = |start_ms, end_ms, text| {
+            let line = [mic_line(start_ms, end_ms, text)];
+            [0, 1, 2].map(|index| plan.has_words(index, &line))
         };
-        assert_eq!(
-            both(mic_line(4_000, 6_000, "over the edge")),
-            [false, false]
-        );
-        assert_eq!(both(mic_line(1_000, 5_000, "in the first")), [true, false]);
-        // A recognizer can end the last line a moment after the sound.
-        assert_eq!(both(mic_line(6_000, 9_300, "in the last")), [false, true]);
-        assert_eq!(
-            both(mic_line(6_000, 7_000, "[BLANK_AUDIO]")),
-            [false, false]
-        );
+        assert_eq!(with_words(1_000, 5_100, "first"), [true, false, false]);
+        assert_eq!(with_words(4_980, 7_000, "early"), [false, true, false]);
+        assert_eq!(with_words(9_100, 10_900, "pause"), [false; 3]);
+        assert_eq!(with_words(14_000, 16_500, "last"), [false, false, true]);
+        assert_eq!(with_words(1_000, 2_000, "[BLANK_AUDIO]"), [false; 3]);
     }
 
     #[test]
