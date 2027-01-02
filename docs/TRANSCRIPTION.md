@@ -64,7 +64,7 @@ Recall never replaces or removes transcript text without an exact copy on disk. 
 
 **The history.** Each transcription has a numbered folder in `.recall/history/`:
 
-- `heard/` has the words as the recognizer gave them. Recall saves them before it changes anything. They stay when the run fails later, or when another run was faster.
+- `heard/` has the words as the recognizer gave them. Recall saves them before it changes anything. They stay when the run fails later, or when another run was faster. Lines that the cleanup drops as echo or as a repeat are here too, and not in `transcript.md`.
 - `replaced.md` is the `transcript.md` from before the run.
 - `older-debug/` has the debug output of version 0.7.19 or older, when there was one. It can have words that are nowhere else.
 - `record.json` says which audio files the transcript was made from, and where each one starts.
