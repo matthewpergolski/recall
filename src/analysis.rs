@@ -340,7 +340,10 @@ pub fn analyze(options: &AnalyzeOptions) -> io::Result<AnalyzeResult> {
     let result_value = extract_agent_result_json(&options.agent, &output).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidData,
-            "Agent finished, but Recall could not extract the expected JSON result with a summary. meeting.md was not changed.",
+            format!(
+                "Agent finished, but Recall could not find notes in its answer. meeting.md was not changed. What the agent printed is in {}",
+                raw_output_path.display()
+            ),
         )
     })?;
 
@@ -683,7 +686,7 @@ fn names_an_unknown_flag(stderr: &str) -> bool {
 
 /// Turns off each MCP server in the Codex settings. Codex has no switch for
 /// all of them, so their names come from Codex itself, asked with the same
-/// profile, folder, and `-c` lines.
+/// profile and `-c` lines, inside the folder that the run will use.
 fn turn_off_codex_servers(prepared: &mut PreparedCommand) -> Result<(), String> {
     // Codex then loads no saved server, and refuses a setting for one.
     if prepared
@@ -694,12 +697,17 @@ fn turn_off_codex_servers(prepared: &mut PreparedCommand) -> Result<(), String> 
         return Ok(());
     }
     let mut args = Vec::new();
+    let mut folder = None;
     let mut given = prepared.args.iter();
     while let Some(arg) = given.next() {
-        if ["-c", "--config", "-p", "--profile", "-C", "--cd"].contains(&arg.as_str()) {
+        if ["-C", "--cd"].contains(&arg.as_str()) {
+            folder = given.next().map(String::as_str);
+        } else if let Some(joined) = arg.strip_prefix("--cd=").or(arg.strip_prefix("-C")) {
+            folder = Some(joined.strip_prefix('=').unwrap_or(joined));
+        } else if ["-c", "--config", "-p", "--profile"].contains(&arg.as_str()) {
             args.push(arg.clone());
             args.extend(given.next().cloned());
-        } else if ["--config=", "--profile=", "--cd=", "-c", "-p", "-C"]
+        } else if ["--config=", "--profile=", "-c", "-p"]
             .iter()
             .any(|flag| arg.starts_with(flag))
         {
@@ -707,12 +715,27 @@ fn turn_off_codex_servers(prepared: &mut PreparedCommand) -> Result<(), String> 
         }
     }
     args.extend(["mcp", "list", "--json"].map(String::from));
+    // A relative `command` is read from the folder Recall started in.
+    let program = match std::path::absolute(&prepared.program) {
+        Ok(path) if prepared.program.contains('/') => path.display().to_string(),
+        _ => prepared.program.clone(),
+    };
     let query = PreparedCommand {
-        program: prepared.program.clone(),
+        program,
         args,
         env: prepared.env.clone(),
     };
-    let names = printed_within(command_from_prepared(&query), Stdio::null(), SETTINGS_TIME_LIMIT)
+    let mut command = command_from_prepared(&query);
+    // `mcp list` accepts `-C` but leaves out the servers of that folder.
+    if let Some(folder) = folder {
+        if !Path::new(folder).is_dir() {
+            return Err(format!(
+                "codex: the folder `{folder}` in your `arg` lines does not exist. The transcript was not sent."
+            ));
+        }
+        command.current_dir(folder);
+    }
+    let names = printed_within(command, Stdio::null(), SETTINGS_TIME_LIMIT)
         .and_then(|printed| codex_server_names(&printed))
         .ok_or_else(|| {
             format!(
@@ -1107,11 +1130,28 @@ fn json_from_text(text: &str) -> Option<Value> {
     extract_json_object(trimmed).and_then(|json_text| serde_json::from_str(json_text).ok())
 }
 
+/// The prompt's example is not an answer, and neither is a title alone.
 fn looks_like_meeting_result(value: &Value) -> bool {
-    value
-        .get("summary")
-        .and_then(Value::as_str)
-        .is_some_and(|summary| !summary.trim().is_empty() && summary != EXAMPLE_SUMMARY)
+    if value["summary"] == EXAMPLE_SUMMARY {
+        return false;
+    }
+    let has_text = |key: &str| {
+        value[key]
+            .as_str()
+            .is_some_and(|text| !text.trim().is_empty())
+    };
+    let has_items = |key: &str| value[key].as_array().is_some_and(|items| !items.is_empty());
+    ["summary", "tldr"].into_iter().any(has_text)
+        || [
+            "decisions",
+            "action_items",
+            "actionItems",
+            "insights",
+            "questions",
+            "followups",
+        ]
+        .into_iter()
+        .any(has_items)
 }
 
 fn extract_json_object(output: &str) -> Option<&str> {

@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -754,6 +754,8 @@ struct StandInRun {
     args: Vec<String>,
     opencode_config: String,
     server_query: String,
+    /// The folder that `server_query` was asked in.
+    server_query_folder: String,
 }
 
 /// Runs `recall analyze` with a stand-in for `agent`, set up through
@@ -783,7 +785,7 @@ fn analyze_with_stand_in(agent: &str, extra: &str) -> Result<StandInRun, String>
         r#"#!/bin/sh
 if [ "$*" = --version ]; then echo "${PI_VERSION-0.68.0}" >&2; exit; fi
 if [ "$1" = debug ]; then printf '%s' "$SAVED_SETTINGS"; exit; fi
-case "$*" in *"mcp list --json") printf '%s' "${SAVED_SERVERS-[]}"; printf '%s\n' "$@" >"$RECORD_DIR/query"; exit;; esac
+case "$*" in *"mcp list --json") printf '%s' "${SAVED_SERVERS-[]}"; printf '%s\n' "$@" >"$RECORD_DIR/query"; pwd -P >"$RECORD_DIR/query-folder"; exit;; esac
 if [ -n "$TOO_OLD" ]; then echo "error: unexpected argument '--deny' found" >&2; exit 2; fi
 printf '%s\0' "$@" >"$RECORD_DIR/args"
 printf '%s' "$OPENCODE_CONFIG_CONTENT" >"$RECORD_DIR/opencode-config"
@@ -825,6 +827,7 @@ echo '{"summary":"Done","decisions":[],"action_items":[],"questions":[],"followu
         args: args.split_terminator('\0').map(str::to_string).collect(),
         opencode_config: fs::read_to_string(root.join("opencode-config")).unwrap(),
         server_query: fs::read_to_string(root.join("query")).unwrap_or_default(),
+        server_query_folder: fs::read_to_string(root.join("query-folder")).unwrap_or_default(),
     };
     assert!(run.args.iter().any(|arg| arg == "user-model"), "{agent}");
     let _ = fs::remove_dir_all(root);
@@ -977,7 +980,7 @@ fn analyze_tools_off_stops_when_it_cannot_be_sure() {
 #[cfg(unix)]
 #[test]
 fn analyze_tools_off_codex_passes_on_a_profile_written_as_one_word() {
-    for word in ["-pwork", "-p=work", "-cprofile=work", "-C/tmp"] {
+    for word in ["-pwork", "-p=work", "-cprofile=work"] {
         let run = analyze_with_stand_in("codex", &format!("arg = \"{word}\"\n")).unwrap();
         assert!(
             run.server_query.lines().any(|arg| arg == word),
@@ -985,6 +988,54 @@ fn analyze_tools_off_codex_passes_on_a_profile_written_as_one_word() {
             run.server_query
         );
     }
+}
+
+/// Codex lists the servers of a folder only when it is asked inside it.
+#[cfg(unix)]
+#[test]
+fn analyze_tools_off_codex_asks_in_the_folder_it_will_use() {
+    let root = unique_storage("codex-folder");
+    fs::create_dir_all(&root).unwrap();
+    let folder = root.canonicalize().unwrap();
+    let folder = folder.to_str().unwrap();
+    // `cargo test` runs in the folder of the package.
+    let package = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .canonicalize()
+        .unwrap();
+    let relative = package.join("docs");
+    let relative = relative.to_str().unwrap();
+    for (words, expected) in [
+        (vec!["-C", folder], folder),
+        (vec!["--cd", folder], folder),
+        (vec![&format!("-C{folder}")], folder),
+        (vec![&format!("-C={folder}")], folder),
+        (vec![&format!("--cd={folder}")], folder),
+        (vec!["-C", "docs"], relative),
+        (vec!["--cd=docs"], relative),
+        (vec!["--cd=docs", "-C", folder], folder),
+        (vec!["-C", folder, "-Cdocs"], relative),
+        (vec![], package.to_str().unwrap()),
+    ] {
+        let lines: String = words
+            .iter()
+            .map(|word| format!("arg = \"{word}\"\n"))
+            .collect();
+        let run = analyze_with_stand_in("codex", &lines).unwrap();
+        assert_eq!(run.server_query_folder.trim_end(), expected, "{words:?}");
+        for word in &words {
+            assert!(run.args.iter().any(|arg| arg == word), "{words:?}");
+        }
+    }
+    for word in [format!("-C{folder}/missing"), "--cd=missing".to_string()] {
+        let Err(error) = analyze_with_stand_in("codex", &format!("arg = \"{word}\"\n")) else {
+            panic!("{word}: analysis ran");
+        };
+        assert!(
+            error.contains("does not exist. The transcript was not sent."),
+            "{word}: {error}"
+        );
+    }
+    let _ = fs::remove_dir_all(root);
 }
 
 /// Runs `recall analyze` over good notes with an agent that prints `output`.
@@ -1029,6 +1080,11 @@ fn notes_after(agent: &str, output: &str) -> (String, bool) {
         .output()
         .expect("failed to run recall analyze");
     let notes = fs::read_to_string(session.join("meeting.md")).unwrap();
+    if !run.status.success() {
+        let error = output_text(&run);
+        let (_, raw) = error.split_once("What the agent printed is in ").unwrap();
+        assert_eq!(fs::read_to_string(raw.trim()).unwrap(), output);
+    }
     let _ = fs::remove_dir_all(root);
     (notes, run.status.success())
 }
@@ -1095,4 +1151,34 @@ fn a_refusal_never_replaces_good_notes() {
     let output = format!("{thought}\n{}", printed_by("codex", &[refusal]));
     let (notes, ok) = notes_after("codex", &output);
     assert!(!ok && notes == "good notes", "{notes}");
+}
+
+#[cfg(unix)]
+#[test]
+fn an_answer_needs_a_summary_a_tldr_or_one_item() {
+    let answers = [
+        r#"{"title":"Short","summary":"KEEP"}"#,
+        r#"{"title":"Short","summary":"","decisions":[{"decision":"KEEP"}]}"#,
+        r#"{"title":"Short","summary":null,"action_items":[{"task":"KEEP"}]}"#,
+        r#"{"actionItems":[{"task":"KEEP"}]}"#,
+        r#"{"summary":"","tldr":"KEEP"}"#,
+        r#"{"insights":[{"insight":"KEEP"}]}"#,
+        r#"{"questions":[{"question":"KEEP"}]}"#,
+        r#"{"followups":[{"item":"KEEP"}]}"#,
+    ];
+    let not_answers = [
+        r#"{"title":"Short"}"#,
+        r#"{"title":"Short","summary":" ","tldr":"","decisions":[],"action_items":[],"insights":[],"questions":[],"followups":[]}"#,
+        r#"{"title":"Short","summary":"Concise meeting summary.","tldr":"X","decisions":[{"decision":"X"}]}"#,
+    ];
+    for agent in ["grok", "cline", "codex", "claude", "opencode", "pi"] {
+        for answer in answers {
+            let (notes, ok) = notes_after(agent, &printed_by(agent, &[answer]));
+            assert!(ok && notes.contains("KEEP"), "{agent} {answer}: {notes}");
+        }
+        for text in not_answers {
+            let (notes, ok) = notes_after(agent, &printed_by(agent, &[text]));
+            assert!(!ok && notes == "good notes", "{agent} {text}: {notes}");
+        }
+    }
 }

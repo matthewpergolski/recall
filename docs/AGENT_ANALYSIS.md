@@ -49,14 +49,14 @@ What stays possible:
 Your own `arg` lines can turn tools back on:
 
 - Grok and Claude: none that we found.
-- Codex: `--sandbox` with a mode that can write, and `--dangerously-bypass-approvals-and-sandbox`, let it change files. `--remote` and `--cloud` use a server that does not get Recall's settings. With `--ignore-user-config`, an MCP server that you add with `-c` stays on.
+- Codex: `--sandbox` with a mode that can write, and `--dangerously-bypass-approvals-and-sandbox`, let it change files. `--remote` and `--cloud` use a server that does not get Recall's settings. With `--ignore-user-config`, an MCP server that you add with `-c` stays on. With `--trust`, in a folder that Codex does not know yet, the MCP servers of that folder stay on for that run.
 - Cline: `--yolo` (`-y`) or `--zen` (`-z`). Your `--auto-approve true` does not, because Recall's `false` comes after it.
 - Pi: `--tools` (`-t`) turns on the tools it names.
 - OpenCode: `--command` runs any ``!`...` `` shell line in the text it is given, whatever the rules say, so a transcript or note that holds one runs it. `--attach` uses a server that does not get Recall's setting, so that server's own rules apply. `--dir` points OpenCode at another folder, where Recall does not look for agents, so an allow rule on one of those agents applies.
 
 An `arg` line that is only `--` stops the launch. Your `command` and `env` lines can change what runs: a wrapper has to pass Recall's arguments on unchanged.
 
-**Codex.** Recall first asks for your MCP servers with `codex mcp list --json`, with your `-c`, `--profile`, and `--cd` lines. A `command` wrapper has to pass that through and print nothing of its own.
+**Codex.** Recall first asks for your MCP servers with `codex mcp list --json`, with your `-c` and `--profile` lines. It asks inside the folder that your last `--cd` (`-C`) line names, and stops with an error when that folder does not exist. A relative folder is read from the folder you started Recall in. A `command` wrapper has to pass that through and print nothing of its own.
 
 **OpenCode.** It runs the agent it would have run anyway, so the model and the prompt that you saved on it still apply. Recall first reads your settings with `opencode debug config --pure`, then denies every tool on each agent in them, so your saved allow rules lose. A `command` wrapper has to pass that through and print nothing of its own. If `OPENCODE_CONFIG_CONTENT` is already set, by an `env.` line or by your shell, Recall keeps its other settings and replaces the `permission` entries. A value that is not a plain JSON object stops the launch with an error. OpenCode 2 does not accept `--pure`, so analysis with it stops with an error.
 
