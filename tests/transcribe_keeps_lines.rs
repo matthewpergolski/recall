@@ -19,6 +19,7 @@ while [ $# -gt 1 ]; do
   case "$1" in
     -hide_banner) describe=1 ;;
     concat) list=1 ;;
+    f32le) measure=1 ;;
     -i) input=$2 ;;
   esac
   shift
@@ -29,8 +30,10 @@ if [ -n "$describe" ]; then
   exit 1
 fi
 case "$last" in
-  -) grep -q '^say ' "$input" && [ -z "$list" ] && case "$input" in *.m4a) exit 0 ;; esac; exit 1 ;;
-  *%05d.wav) cp "$input" "$(dirname "$last")/chunk-00000.wav" ;;
+  -) if [ -n "$measure" ] && [ -n "$FAKE_LEVELS" ]; then cat "$FAKE_LEVELS"; exit; fi
+     grep -q '^say ' "$input" && [ -z "$list" ] && case "$input" in *.m4a) exit 0 ;; esac; exit 1 ;;
+  *%05d.wav) [ -n "$FAKE_DECODE_ERROR" ] && echo 'Error submitting packet to decoder' >&2
+    cp "$input" "$(dirname "$last")/chunk-00000.wav" ;;
   *) if [ -n "$list" ]; then
        sed "s/^file '\(.*\)'$/\1/" "$input" | while read -r part; do
          case "$part" in
@@ -57,6 +60,7 @@ while [ $# -gt 1 ]; do
   shift
 done
 deaf_to='~'
+[ -n "$FAKE_WHISPER_MISSES" ] && deaf_to=$FAKE_WHISPER_MISSES
 sed "s/^say $deaf_to.*/say ~/" "$1" >"$out.heard"
 sed -n 's/^say \([^~]\)/\1/p' "$out.heard" >"$out.txt"
 [ -n "$FAKE_WHISPER_WRITES_NO_TIMES" ] && exit 0
@@ -64,10 +68,17 @@ awk 'BEGIN { print "WEBVTT\n" }
   /^pause / { t += $2 / 1000 }
   /^say ~/ { t += 5; next }
   /^say / {
-    printf "00:%02d:%02d.000 --> 00:%02d:%02d.500\n", t/60, t%60, (t+4)/60, (t+4)%60
+    bad = ENVIRON["FAKE_WHISPER_BAD_TIME"]
+    if (bad != "" && index($0, bad)) printf "00:0x:%02d.000 --> 00:%02d:%02d.500\n", t%60, (t+4)/60, (t+4)%60
+    else printf "00:%02d:%02d.000 --> 00:%02d:%02d.500\n", t/60, t%60, (t+4)/60, (t+4)%60
     print substr($0, 5) "\n"
     t += 5
   }' "$out.heard" >"$out.vtt"
+if [ -n "$AFTER_TRANSCRIPTION" ]; then
+  after=$AFTER_TRANSCRIPTION
+  unset AFTER_TRANSCRIPTION FAKE_WHISPER_MISSES
+  /bin/sh -c "$after" || exit 1
+fi
 "#;
 
 struct Session {
@@ -785,5 +796,439 @@ fn transcribe_keeps_lines_when_another_transcription_finishes_first() {
             BUDGET,
             "- [00:05.000 - 00:09.500] **call:** Shipping moves into March",
         ]
+    );
+}
+
+// Ways to lose words or audio that the review of 8fdc0bb found.
+//
+// Each test asks only for the promise: a word Recall has published or heard is
+// still in a file that the next run does not replace, or its audio is there.
+
+impl Session {
+    /// The text of every file that lasts. The debug output and the work folder
+    /// are cleared by the next run, so words that are only there are lost.
+    fn lasting_texts(&self) -> Vec<String> {
+        let passing = ["audio", ".recall/transcription", ".recall/work"];
+        let mut folders = vec![self.path.clone()];
+        let mut texts = Vec::new();
+        while let Some(folder) = folders.pop() {
+            for entry in fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                if passing.iter().any(|name| path == self.path.join(name)) {
+                    continue;
+                }
+                if path.is_dir() {
+                    folders.push(path);
+                } else {
+                    texts.push(String::from_utf8_lossy(&fs::read(path).unwrap()).into_owned());
+                }
+            }
+        }
+        texts
+    }
+
+    fn still_has(&self, words: &str) -> bool {
+        self.lasting_texts().iter().any(|text| text.contains(words))
+    }
+
+    fn has_audio(&self, name: &str) -> bool {
+        self.path.join("audio").join(name).exists()
+    }
+
+    /// Runs `recall transcribe` with these settings and returns what it says.
+    fn transcribe_with(&self, settings: &[(&str, &str)]) -> String {
+        let output = self
+            .transcribe_command()
+            .envs(settings.iter().copied())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", output_text(&output));
+        // These lines name each track that was read, whatever became of it.
+        let said = output_text(&output);
+        let notes = said.lines().filter(|line| !line.starts_with("  Track:"));
+        notes.map(|line| format!("{line}\n")).collect()
+    }
+
+    fn write_audio(&self, name: &str, words: &str) {
+        let padding = "-".repeat(64);
+        fs::write(
+            self.path.join("audio").join(name),
+            format!("say {words}\n{padding}\n"),
+        )
+        .unwrap();
+    }
+}
+
+/// Review 1. Recall 0.7.19 wrote no timeline.
+#[test]
+fn review_1_a_second_run_after_an_upgrade_keeps_the_old_take() {
+    let session = Session::new("upgrade-twice");
+    take(&session, 1, &["Budget is the first topic today"], &[]);
+    assert_eq!(session.transcribe(), [BUDGET]);
+    assert!(session.audio_files().is_empty());
+    let _ = fs::remove_dir_all(session.path.join(".recall/timeline"));
+    let _ = fs::create_dir(session.path.join(".recall/timeline"));
+
+    session.keep_audio(true);
+    take(&session, 2, &["Warehouse keys are with Dana"], &[]);
+    for run in 1..=2 {
+        session.transcribe();
+        assert!(session.still_has("Budget is the first topic"), "run {run}");
+    }
+}
+
+/// Review 2. The other speaker talks during the line that the second run
+/// misses.
+#[test]
+fn review_2_a_missed_line_is_kept_while_the_other_speaker_talks() {
+    let session = Session::new("missed-under-call");
+    session.keep_audio(true);
+    take(
+        &session,
+        1,
+        &[
+            "Budget is the first topic today",
+            "Warehouse keys are with Dana",
+        ],
+        &["~", "Shipping moves into March"],
+    );
+    assert_eq!(session.transcribe().len(), 3);
+    session.keep_audio(false);
+    session.transcribe_with(&[("FAKE_WHISPER_MISSES", "Warehouse")]);
+    assert!(
+        session.still_has("Warehouse keys are with Dana"),
+        "audio left: {:?}",
+        session.audio_files()
+    );
+}
+
+/// Review 3. A changed heading looks like the one Recall writes.
+#[test]
+fn review_3_a_heading_changed_by_hand_is_kept() {
+    let session = three_takes("heading-by-hand");
+    let typed = session.transcript().replacen(
+        "# Transcript: Sync",
+        "# Transcript: Call with Dana about the lease",
+        1,
+    );
+    fs::write(session.path.join("transcript.md"), typed).unwrap();
+    session.transcribe();
+    assert!(session.still_has("Call with Dana about the lease"));
+}
+
+/// Review 3. One of two equal lines goes.
+#[test]
+fn review_3_a_line_repeated_by_hand_is_kept_twice() {
+    let session = three_takes("repeat-by-hand");
+    let typed = session
+        .transcript()
+        .replacen(BUDGET, &format!("{BUDGET}\n{BUDGET}"), 1);
+    fs::write(session.path.join("transcript.md"), typed).unwrap();
+    session.transcribe();
+    assert!(session
+        .lasting_texts()
+        .iter()
+        .any(|text| text.matches(BUDGET).count() == 2));
+}
+
+/// Review 4. The recognizer gives one line a start time that cannot be read.
+#[test]
+fn review_4_a_line_with_a_broken_time_is_not_lost() {
+    let session = Session::new("broken-time");
+    take(
+        &session,
+        1,
+        &[
+            "Budget is the first topic today",
+            "Warehouse keys are with Dana",
+        ],
+        &[],
+    );
+    session.transcribe_with(&[("FAKE_WHISPER_BAD_TIME", "Warehouse")]);
+    assert!(
+        session.has_audio("mic-001.m4a") || session.still_has("Warehouse keys are with Dana"),
+        "{:?}",
+        session.lines()
+    );
+}
+
+/// Review 4. The cleanup takes a short answer for the speaker's echo.
+#[test]
+fn review_4_an_answer_the_cleanup_drops_is_not_lost() {
+    let session = Session::new("dropped-answer");
+    take(
+        &session,
+        1,
+        &["Yes"],
+        &["Do you approve the lease for March"],
+    );
+    // Without loudness the words decide, as when the audio cannot tell.
+    session.transcribe_with(&[("FAKE_LEVELS", "/none")]);
+    let has_answer = session
+        .lasting_texts()
+        .iter()
+        .flat_map(|text| text.lines())
+        .any(|line| line.trim_end().ends_with("Yes"));
+    assert!(
+        has_answer || session.has_audio("mic-001.m4a"),
+        "{:?}",
+        session.lines()
+    );
+}
+
+/// Review 5. The recorder restarted within the take. Only the first part has
+/// words the recognizer hears.
+#[test]
+fn review_5_a_part_without_words_keeps_its_audio() {
+    let session = Session::new("silent-part");
+    take(&session, 1, &["Budget is the first topic today"], &[]);
+    session.write_audio("mic-001-part-02.m4a", "~ Warehouse keys are with Dana");
+    assert_eq!(session.transcribe(), [BUDGET]);
+    assert!(session.has_audio("mic-001-part-02.m4a"));
+}
+
+/// Review 6. Ten minutes of room sound with half a second of loud speech. The
+/// recognizer hears nothing.
+#[test]
+fn review_6_a_short_loud_answer_is_not_silence() {
+    let session = Session::new("short-answer");
+    take(&session, 1, &["~"; 120], &[]);
+    let quiet = 0.01_f32.to_le_bytes();
+    let loud = 0.25_f32.to_le_bytes();
+    let samples = 600 * 8_000;
+    let levels: Vec<u8> = (0..samples)
+        .flat_map(|at| {
+            if (2_000_000..2_004_000).contains(&at) {
+                loud
+            } else {
+                quiet
+            }
+        })
+        .collect();
+    let path = session.root.join("levels.f32");
+    fs::write(&path, levels).unwrap();
+    session.transcribe_with(&[("FAKE_LEVELS", path.to_str().unwrap())]);
+    assert!(session.has_audio("mic-001.m4a"));
+}
+
+/// Review 7. Another program replaces the file after Recall read it. The new
+/// content has the same length.
+#[test]
+fn review_7_audio_replaced_during_a_run_is_not_deleted() {
+    let session = Session::new("replaced-audio");
+    take(&session, 1, &["Original words"], &[]);
+    let file = session.path.join("audio/mic-001.m4a");
+    let during = format!(
+        "sed 's/Original/Replaced/' '{0}' >'{0}.new' && mv '{0}.new' '{0}'",
+        file.display()
+    );
+    session.transcribe_with(&[("DURING_TRANSCRIPTION", &during)]);
+    assert!(session.still_has("Original words"));
+    assert!(
+        session.still_has("Replaced words") || session.has_audio("mic-001.m4a"),
+        "{:?}",
+        session.audio_files()
+    );
+}
+
+/// Review 8. A lock file that a crash left with a byte that is not text.
+#[test]
+fn review_8_a_damaged_lock_file_does_not_stop_recall() {
+    let session = Session::new("damaged-lock");
+    take(&session, 1, &["Budget is the first topic today"], &[]);
+    fs::write(session.path.join(".recall/state/publish.lock"), [0xff]).unwrap();
+    assert_eq!(session.transcribe(), [BUDGET]);
+}
+
+/// Review 8. Two runs share a work folder. The second one replaces what the
+/// recognizer gave the first, which then deletes the audio.
+#[test]
+fn review_8_two_runs_at_once_do_not_share_their_work() {
+    let session = Session::new("shared-work");
+    take(
+        &session,
+        1,
+        &[
+            "Budget is the first topic today",
+            "Warehouse keys are with Dana",
+        ],
+        &[],
+    );
+    let keeps = session.root.join("keeps/recall");
+    fs::create_dir_all(&keeps).unwrap();
+    fs::write(keeps.join("config.toml"), "keep_audio = true\n").unwrap();
+    let other = session.transcribe_command();
+    let mut after = format!(
+        "FAKE_WHISPER_MISSES=Warehouse XDG_CONFIG_HOME='{}'",
+        session.root.join("keeps").display()
+    );
+    for word in std::iter::once(other.get_program()).chain(other.get_args()) {
+        after.push_str(&format!(" '{}'", word.to_string_lossy()));
+    }
+    session.transcribe_with(&[("AFTER_TRANSCRIPTION", &after)]);
+    assert!(
+        session.still_has("Warehouse keys are with Dana") || session.has_audio("mic-001.m4a"),
+        "{:?}",
+        session.lines()
+    );
+}
+
+/// Review 9. The folder cannot be opened, so Recall cannot make sure that the
+/// new transcript is on disk.
+#[test]
+fn review_9_audio_stays_when_the_folder_cannot_be_synced() {
+    let session = Session::new("no-folder-sync");
+    take(&session, 1, &["Budget is the first topic today"], &[]);
+    let allow = |mode| {
+        fs::set_permissions(&session.path, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    allow(0o300);
+    let can_open = fs::File::open(&session.path).is_ok();
+    let output = session.transcribe_command().output().unwrap();
+    allow(0o700);
+    if can_open {
+        eprintln!("skipped: this user can open every folder");
+        return;
+    }
+    assert!(session.has_audio("mic-001.m4a"), "{}", output_text(&output));
+}
+
+/// Not in the review. ffmpeg skips damaged audio, says so, and still reports
+/// success.
+#[test]
+fn audio_that_is_decoded_with_errors_is_not_deleted() {
+    let session = Session::new("decode-error");
+    take(&session, 1, &["Budget is the first topic today"], &[]);
+    let said = session.transcribe_with(&[("FAKE_DECODE_ERROR", "1")]);
+    assert!(session.has_audio("mic-001.m4a"), "{said}");
+}
+
+/// Review, medium. No words are lost, but nobody says that take 2 is missing.
+#[test]
+fn review_medium_audio_that_cannot_be_read_is_named() {
+    let session = Session::new("unreadable-named");
+    take(&session, 1, &["Budget is the first topic today"], &[]);
+    take(&session, 2, &["Warehouse keys are with Dana"], &[]);
+    fs::write(session.path.join("audio/mic-002.m4a"), "x".repeat(100)).unwrap();
+    let said = session.transcribe_with(&[]);
+    assert!(session.has_audio("mic-002.m4a"));
+    assert!(said.contains("mic-002.m4a"), "{said}");
+}
+
+/// Review, medium. A copy of audio that should be gone stays in a hidden
+/// folder.
+#[test]
+fn review_medium_no_hidden_copy_of_deleted_audio_stays() {
+    let session = Session::new("hidden-copy");
+    take(&session, 1, &["Budget is the first topic today"], &[]);
+    take(&session, 2, &["Warehouse keys are with Dana"], &[]);
+    session.transcribe();
+    assert!(session.audio_files().is_empty());
+    let work = session.path.join(".recall/work/transcription");
+    assert!(!work.join("mic-concat.m4a").exists());
+}
+
+/// Review, medium. The transcript stops naming the files with earlier text.
+#[test]
+fn review_medium_earlier_copies_stay_named_when_one_is_removed() {
+    let session = three_takes("gap-in-copies");
+    for _ in 0..2 {
+        let typed = format!("{}\nAsk Dana twice.\n", session.transcript());
+        fs::write(session.path.join("transcript.md"), typed).unwrap();
+        session.transcribe();
+    }
+    let second = "transcript-earlier-2.md";
+    assert!(session.path.join(second).exists());
+    assert!(session.transcript().contains(second));
+    fs::remove_file(session.path.join("transcript-earlier-1.md")).unwrap();
+    session.transcribe();
+    assert!(session.path.join(second).exists());
+    assert!(session.transcript().contains(second));
+}
+
+/// Review, medium. Resume gives the joined copy the name of take 1.
+#[test]
+fn review_medium_a_joined_copy_named_as_take_1_is_not_read_again() {
+    let session = Session::new("joined-as-take-1");
+    session.keep_audio(true);
+    take(&session, 1, &["Budget is the first topic today"], &[]);
+    take(&session, 2, &["Warehouse keys are with Dana"], &[]);
+    assert_eq!(session.transcribe(), [BUDGET, WAREHOUSE]);
+    let audio = session.path.join("audio");
+    fs::remove_file(audio.join("mic-002.m4a")).unwrap();
+    fs::copy(audio.join("mic.m4a"), audio.join("mic-001.m4a")).unwrap();
+    take(&session, 3, &["Renewal is signed on Friday"], &[]);
+    assert_eq!(session.transcribe(), [BUDGET, WAREHOUSE, RENEWAL]);
+}
+
+/// Review, medium. Recall 0.7.19 wrote the transcript in between: it forgot
+/// take 1 and put take 2 first.
+#[test]
+fn review_medium_a_take_is_not_doubled_after_a_rollback() {
+    let session = Session::new("rollback");
+    take(&session, 1, &["Budget is the first topic today"], &[]);
+    session.transcribe();
+    session.keep_audio(true);
+    take(&session, 2, &["Warehouse keys are with Dana"], &[]);
+    assert_eq!(session.transcribe(), [BUDGET, WAREHOUSE]);
+    let old = session
+        .transcript()
+        .replace(&format!("{BUDGET}\n"), "")
+        .replace("00:05.000 - 00:09.500", "00:00.000 - 00:04.500");
+    fs::write(session.path.join("transcript.md"), old).unwrap();
+    let lines = session.transcribe();
+    let doubled = lines.iter().filter(|line| line.contains("Warehouse"));
+    assert_eq!(doubled.count(), 1, "{lines:#?}");
+}
+
+/// Review, medium. Take 2 could not be read at first. Its lines are out of
+/// order, or the user is told where they are.
+#[test]
+fn review_medium_a_take_read_later_is_in_order_or_named() {
+    let session = Session::new("read-later");
+    take(&session, 1, &["Budget is the first topic today"], &[]);
+    take(&session, 2, &["Warehouse keys are with Dana"], &[]);
+    take(&session, 3, &["Renewal is signed on Friday"], &[]);
+    let second = session.path.join("audio/mic-002.m4a");
+    let words = fs::read(&second).unwrap();
+    fs::write(&second, "x".repeat(100)).unwrap();
+    session.transcribe();
+    fs::write(&second, words).unwrap();
+    let said = session.transcribe_with(&[]);
+    let at = |words: &str| {
+        let lines = session.lines();
+        lines.iter().position(|line| line.contains(words)).unwrap()
+    };
+    let is_in_order = at("Budget") < at("Warehouse") && at("Warehouse") < at("Renewal");
+    assert!(
+        is_in_order || said.contains("mic-002.m4a"),
+        "{:#?}\n{said}",
+        session.lines()
+    );
+}
+
+/// Review 7. The user removes a line by hand. Its audio is then the only place
+/// with the words, and a run that reads only the other track deletes it.
+#[test]
+fn review_7_words_removed_by_hand_keep_their_audio() {
+    let session = Session::new("removed-by-hand");
+    session.keep_audio(true);
+    take(&session, 1, &["Budget is the first topic today"], &[]);
+    assert_eq!(session.transcribe(), [BUDGET]);
+    let edited = session.transcript().replace(&format!("{BUDGET}\n"), "");
+    fs::write(session.path.join("transcript.md"), edited).unwrap();
+
+    session.keep_audio(false);
+    take(&session, 2, &[], &["Shipping moves into March"]);
+    let output = session
+        .transcribe_command()
+        .args(["--track", "call"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", output_text(&output));
+    assert!(
+        session.has_audio("mic-001.m4a") || session.still_has("Budget is the first topic"),
+        "{}",
+        output_text(&output)
     );
 }

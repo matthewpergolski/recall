@@ -1969,6 +1969,26 @@ mod tests {
         let _ = fs::remove_dir_all(session);
     }
 
+    /// Review 8 of pull request 30. The holder could not write its id, or it
+    /// was stopped for five seconds before it did.
+    #[test]
+    fn review_8_a_held_publish_lock_without_an_id_is_not_taken_over() {
+        let session = unique_session_dir("lock-no-id");
+        let held = lock_session_publish(&session).unwrap();
+        let path = crate::session::state_dir(&session).join("publish.lock");
+        let file = fs::File::create(&path).unwrap();
+        file.set_modified(SystemTime::now() - Duration::from_secs(6))
+            .unwrap();
+        let waiting = session.clone();
+        let waiter = std::thread::spawn(move || drop(lock_session_publish(&waiting)));
+        std::thread::sleep(Duration::from_millis(500));
+        let has_two_holders = waiter.is_finished();
+        drop(held);
+        waiter.join().unwrap();
+        let _ = fs::remove_dir_all(session);
+        assert!(!has_two_holders);
+    }
+
     #[test]
     fn a_publish_lock_without_its_id_yet_is_not_taken_over() {
         let session = unique_session_dir("young-lock");
