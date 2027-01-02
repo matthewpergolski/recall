@@ -1160,7 +1160,7 @@ fn an_answer_needs_a_summary_a_tldr_or_one_item() {
         r#"{"title":"Short","summary":"KEEP"}"#,
         r#"{"title":"Short","summary":"","decisions":[{"decision":"KEEP"}]}"#,
         r#"{"title":"Short","summary":null,"action_items":[{"task":"KEEP"}]}"#,
-        r#"{"actionItems":[{"task":"KEEP"}]}"#,
+        r#"{"actionItems":[{"task":""},{"task":"KEEP"}]}"#,
         r#"{"summary":"","tldr":"KEEP"}"#,
         r#"{"insights":[{"insight":"KEEP"}]}"#,
         r#"{"questions":[{"question":"KEEP"}]}"#,
@@ -1170,6 +1170,8 @@ fn an_answer_needs_a_summary_a_tldr_or_one_item() {
         r#"{"title":"Short"}"#,
         r#"{"title":"Short","summary":" ","tldr":"","decisions":[],"action_items":[],"insights":[],"questions":[],"followups":[]}"#,
         r#"{"title":"Short","summary":"Concise meeting summary.","tldr":"X","decisions":[{"decision":"X"}]}"#,
+        r#"{"title":"Short","summary":"\n","tldr":" \n","decisions":[{"decision":"","evidence":"","timestamp":""}],"action_items":[{"task":" "}],"insights":[{"insight":"\n"}],"questions":[{"question":" \n "}],"followups":[{"item":""}]}"#,
+        r#"{"actionItems":[{"task":" ","owner":"Name"}]}"#,
     ];
     for agent in ["grok", "cline", "codex", "claude", "opencode", "pi"] {
         for answer in answers {

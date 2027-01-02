@@ -1130,28 +1130,33 @@ fn json_from_text(text: &str) -> Option<Value> {
     extract_json_object(trimmed).and_then(|json_text| serde_json::from_str(json_text).ok())
 }
 
-/// The prompt's example is not an answer, and neither is a title alone.
+/// The prompt's example is not an answer, and neither is a title alone or a
+/// form left blank.
 fn looks_like_meeting_result(value: &Value) -> bool {
     if value["summary"] == EXAMPLE_SUMMARY {
         return false;
     }
-    let has_text = |key: &str| {
-        value[key]
+    let has_text = |holder: &Value, key: &str| {
+        holder[key]
             .as_str()
             .is_some_and(|text| !text.trim().is_empty())
     };
-    let has_items = |key: &str| value[key].as_array().is_some_and(|items| !items.is_empty());
-    ["summary", "tldr"].into_iter().any(has_text)
+    has_text(value, "summary")
+        || has_text(value, "tldr")
         || [
-            "decisions",
-            "action_items",
-            "actionItems",
-            "insights",
-            "questions",
-            "followups",
+            ("decisions", "decision"),
+            ("action_items", "task"),
+            ("actionItems", "task"),
+            ("insights", "insight"),
+            ("questions", "question"),
+            ("followups", "item"),
         ]
         .into_iter()
-        .any(has_items)
+        .any(|(list, text)| {
+            value[list]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|item| has_text(item, text)))
+        })
 }
 
 fn extract_json_object(output: &str) -> Option<&str> {
