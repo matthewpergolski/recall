@@ -42,7 +42,12 @@ fi
 case "$last" in
   -) if [ -n "$measure" ] && [ -n "$FAKE_LEVELS" ]; then cat "$FAKE_LEVELS"; exit; fi
      grep -q '^say ' "$input" && [ -z "$list" ] && case "$input" in *.m4a) exit 0 ;; esac; exit 1 ;;
-  *%05d.wav) cp "$input" "$(dirname "$last")/chunk-00000.wav" ;;
+  *%05d.wav) chunk=$(dirname "$last")/chunk-00000.wav
+     cp "$input" "$chunk"
+     # As long as the sound: 32 bytes for each millisecond.
+     ms=$(awk '/^say /{ms += 5000} /^pause /{ms += $2} END{print ms + 0}' "$input")
+     [ -n "$FAKE_LOSES_SOUND" ] && ms=$((ms - 1000))
+     head -c $((ms * 32)) /dev/zero | tr '\0' - >>"$chunk" ;;
   *) if [ -n "$list" ]; then
        sed "s/^file '\(.*\)'$/\1/" "$input" | while read -r part; do
          case "$part" in
@@ -1163,10 +1168,15 @@ fn review_8_two_runs_at_once_do_not_share_their_work() {
 fn review_9_audio_stays_when_the_folder_cannot_be_synced() {
     let session = Session::new("no-folder-sync");
     take(&session, 1, &["Budget is the first topic today"], &[]);
-    let said = session.transcribe_with(&[("RECALL_TEST_STEP", "fail swap")]);
-    assert_eq!(session.lines(), [BUDGET]);
-    assert!(session.has_audio("mic-001.m4a"), "{said}");
-    assert!(said.contains("No audio was deleted"), "{said}");
+    for step in ["fail pointer", "fail swap"] {
+        let session = Session::new("no-sync");
+        take(&session, 1, &["Budget is the first topic today"], &[]);
+        let said = session.transcribe_with(&[("RECALL_TEST_STEP", step)]);
+        assert_eq!(session.lines(), [BUDGET]);
+        assert!(session.has_audio("mic-001.m4a"), "{step}: {said}");
+        assert!(said.contains("No audio was deleted"), "{step}: {said}");
+    }
+    session.transcribe_with(&[("RECALL_TEST_STEP", "fail swap")]);
     // The next run makes sure first, and the one after that may delete.
     session.transcribe();
     assert!(session.has_audio("mic-001.m4a"));
@@ -1312,6 +1322,106 @@ fn review_7_words_removed_by_hand_keep_their_audio() {
         "{}",
         output_text(&output)
     );
+}
+
+/// A heading between two lines is not the end of the conversation.
+#[test]
+fn lines_under_a_heading_typed_by_hand_stay() {
+    let (session, earlier) = Session::two_takes_without_audio("typed-heading", true);
+    let typed = session
+        .transcript()
+        .replace(&earlier[2], &format!("## Pricing\n\n{}", earlier[2]));
+    fs::write(session.path.join("transcript.md"), typed).unwrap();
+    take(&session, 3, &["Renewal is signed on Friday"], &[]);
+    assert_eq!(session.transcribe()[..5], earlier);
+    assert!(session.transcript().contains("\n## Pricing\n"));
+}
+
+/// Take 2 gives nothing to read, and the audio of the call is gone.
+#[test]
+fn a_take_without_readable_audio_does_not_drop_older_lines() {
+    let session = Session::new("nothing-to-read");
+    session.keep_audio(true);
+    let call = ["~", "Shipping moves into March"];
+    take(&session, 1, &["Budget is the first topic today"], &call);
+    let expected = session.transcribe();
+    assert_eq!(expected.len(), 2);
+    session.delete_audio("call-001.m4a");
+    take(&session, 2, &["~"], &[]);
+    fs::write(session.path.join("audio/mic-002.m4a"), "x".repeat(100)).unwrap();
+    for _ in 0..3 {
+        assert_eq!(session.transcribe(), expected);
+    }
+}
+
+/// `mic.m4a` has another join of the same audio, as from another ffmpeg.
+#[test]
+fn a_joined_copy_that_recall_does_not_know_is_not_read_as_new_audio() {
+    let session = three_takes("unknown-joined-copy");
+    let alias = session.path.join("audio/mic.m4a");
+    let mut other = fs::read(&alias).unwrap();
+    other.extend(b"another ffmpeg\n");
+    fs::write(&alias, &other).unwrap();
+    let said = session.transcribe_with(&[]);
+    assert!(said.contains("audio/mic-earlier-1.m4a"), "{said}");
+    let set_aside = session.path.join("audio/mic-earlier-1.m4a");
+    assert_eq!(fs::read(set_aside).unwrap(), other);
+    session.keep_audio(false);
+    session.transcribe();
+    assert_eq!(session.audio_files(), ["mic-earlier-1.m4a"]);
+    take(&session, 4, &[], &["Parking permits expire soon"]);
+    let lines = session.transcribe();
+    assert_eq!(lines[..3], [BUDGET, WAREHOUSE, RENEWAL]);
+    assert_eq!(lines.len(), 4);
+}
+
+/// The listener's file of take 1 has no words and stays. Without start times
+/// it must not push the mic of take 2 behind the call.
+#[test]
+fn both_tracks_of_a_new_take_start_together_after_a_file_that_stayed() {
+    let session = Session::new("level-tracks");
+    session.add_take(
+        1,
+        &["~", "~", "~"],
+        &["Shipping moves into March", "~", "~"],
+        false,
+    );
+    assert_eq!(session.transcribe().len(), 1);
+    assert_eq!(session.audio_files(), ["mic-001.m4a"]);
+    let mic = ["Budget is the first topic today"];
+    let call = ["~", "Parking permits expire soon"];
+    session.add_take(2, &mic, &call, false);
+    assert_eq!(
+        session.transcribe()[1..],
+        [
+            "- [00:15.000 - 00:19.500] **mic:** Budget is the first topic today",
+            "- [00:20.000 - 00:24.500] **call:** Parking permits expire soon",
+        ]
+    );
+}
+
+/// Version 0.7.19 kept words that its cleanup dropped only in the debug output.
+#[test]
+fn the_debug_output_of_an_older_version_is_kept() {
+    let session = session_of_0_7_19("older-debug");
+    session.delete_audio("mic-001.m4a");
+    let debug = session.path.join(".recall/transcription");
+    fs::create_dir_all(&debug).unwrap();
+    fs::write(debug.join("raw-tracks.md"), "Yes, we approve\n").unwrap();
+    take(&session, 2, &["Warehouse keys are with Dana"], &[]);
+    session.transcribe();
+    assert!(session.still_has("Yes, we approve"));
+}
+
+#[test]
+fn audio_stays_when_the_recognizer_did_not_get_all_of_it() {
+    let session = Session::new("lost-sound");
+    take(&session, 1, &["Budget is the first topic today"], &[]);
+    let said = session.transcribe_with(&[("FAKE_LOSES_SOUND", "1")]);
+    assert!(session.has_audio("mic-001.m4a"), "{said}");
+    assert!(said.contains("did not reach the recognizer"), "{said}");
+    session.transcribe();
+    assert!(session.audio_files().is_empty());
 }
 
 /// The limit of the promise. The recognizer skips a sentence and gives no sign,

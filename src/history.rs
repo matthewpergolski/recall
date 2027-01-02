@@ -4,6 +4,7 @@
 //! .recall/history/0007/heard/       what the recognizer gave, as it wrote it
 //! .recall/history/0007/record.json  what transcript.md was made from
 //! .recall/history/0007/replaced.md  the transcript.md before that
+//! .recall/history/0007/older-debug/  the debug output of version 0.7.19 or older
 //! .recall/history/current           the number of the run that is in place
 //! ```
 //!
@@ -15,10 +16,14 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::replace_file::{is_side_file, replace_file, step, swap_files, sync_folder, write_new};
+use crate::replace_file::{
+    is_side_file, replace_file, step, swap_files, sync, sync_folder, write_new,
+};
 use crate::session::{
     history_dir, read_session_title, starting_transcript, transcription_work_dir,
 };
+
+const OLDER_DEBUG: &str = "older-debug";
 
 /// What a transcript was made from.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -109,7 +114,7 @@ impl Record {
             .all(|heard| heard_is_intact(session, heard))
     }
 
-    /// The same files and the same words as `other`, whatever the run numbers
+    /// The same files and the same words as the newer `other`, whatever the run numbers
     /// and the time say.
     pub fn is_same_result(&self, other: &Self) -> bool {
         let plain = |record: &Self| {
@@ -124,7 +129,7 @@ impl Record {
                 record.has_untraced_lines,
             )
         };
-        plain(self) == plain(other)
+        plain(self) == plain(other) && other.joined.iter().all(|copy| self.joined.contains(copy))
     }
 }
 
@@ -250,7 +255,6 @@ impl Run {
     pub fn start(session: &Path) -> io::Result<Self> {
         let all_work = transcription_work_dir(session);
         fs::create_dir_all(&all_work)?;
-        clear_work_of_dead_runs(session, &all_work)?;
         let number = run_numbers(session)?.last().map_or(1, |last| last + 1);
         Self::open(session, &all_work, number)
     }
@@ -275,7 +279,7 @@ impl Run {
     /// Makes sure that what was heard is on disk, and gives its check value.
     pub fn save_heard(&self) -> io::Result<Heard> {
         for (_, path) in files_below(&self.heard)? {
-            File::open(&path)?.sync_all()?;
+            sync(&File::open(&path)?)?;
             if let Some(folder) = path.parent() {
                 sync_folder(folder)?;
             }
@@ -295,6 +299,15 @@ impl Run {
         })
     }
 
+    /// Version 0.7.19 and older saved what the recognizer gave only in the
+    /// debug output, which each run replaces.
+    pub fn keep_older_debug(&self, debug: &Path) -> io::Result<()> {
+        match fs::rename(debug, self.folder.join(OLDER_DEBUG)) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            moved => moved,
+        }
+    }
+
     /// Forgets a run that gave the same as the one before.
     pub fn discard(self) -> io::Result<()> {
         fs::remove_dir_all(&self.folder)
@@ -309,8 +322,13 @@ impl Drop for Run {
 }
 
 /// Work folders hold copies of audio. One that a stopped run left is removed.
-fn clear_work_of_dead_runs(session: &Path, all_work: &Path) -> io::Result<()> {
-    for entry in fs::read_dir(all_work)? {
+/// The caller holds the session lock.
+pub fn clear_work_of_dead_runs(session: &Path) -> io::Result<()> {
+    let entries = match fs::read_dir(transcription_work_dir(session)) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        entries => entries?,
+    };
+    for entry in entries {
         let entry = entry?;
         let name = entry.file_name();
         let Some(number) = name.to_str().and_then(|name| name.strip_prefix("run-")) else {
@@ -331,7 +349,7 @@ fn clear_work_of_dead_runs(session: &Path, all_work: &Path) -> io::Result<()> {
 }
 
 fn remove_if_empty_of_words(run_folder: &Path) {
-    let has_record = ["record.json", "replaced.md", "replaced.old"]
+    let has_record = ["record.json", "replaced.md", "replaced.old", OLDER_DEBUG]
         .iter()
         .any(|name| run_folder.join(name).exists());
     let has_words = files_below(&run_folder.join("heard")).is_ok_and(|files| {

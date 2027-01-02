@@ -17,7 +17,7 @@ pub fn replace_file(path: &Path, contents: &str) -> io::Result<()> {
     File::create(&draft)
         .and_then(|mut file| {
             file.write_all(contents.as_bytes())?;
-            file.sync_all()
+            sync(&file)
         })
         .and_then(|()| fs::rename(&draft, path))
         .map_err(|error| {
@@ -29,16 +29,40 @@ pub fn replace_file(path: &Path, contents: &str) -> io::Result<()> {
         })
 }
 
+/// Makes sure that a file is on disk. Some network disks refuse the strict
+/// form of this on a Mac, and know only the plain one.
+pub fn sync(file: &File) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    unsafe extern "C" {
+        fn fsync(file: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    const REFUSED: [i32; 3] = [22, 25, 45]; // EINVAL, ENOTTY, ENOTSUP
+    match file.sync_all() {
+        Err(error)
+            if error
+                .raw_os_error()
+                .is_some_and(|code| REFUSED.contains(&code)) =>
+        {
+            // The file is open until the call returns.
+            match unsafe { fsync(file.as_raw_fd()) } {
+                0 => Ok(()),
+                _ => Err(io::Error::last_os_error()),
+            }
+        }
+        synced => synced,
+    }
+}
+
 /// Writes a file that must not exist yet, and makes sure it is on disk.
 pub fn write_new(path: &Path, contents: &[u8]) -> io::Result<()> {
     let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
     file.write_all(contents)?;
-    file.sync_all()
+    sync(&file)
 }
 
 /// Makes sure that the names in a folder are on disk.
 pub fn sync_folder(folder: &Path) -> io::Result<()> {
-    File::open(folder)?.sync_all()
+    sync(&File::open(folder)?)
 }
 
 /// Puts `new` at `path` and the file that was there at `new`, in one step.

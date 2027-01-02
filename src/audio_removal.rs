@@ -6,7 +6,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::audio::{audio_dir, SessionLock};
-use crate::history::{file_check, heard_is_intact, Record, Transcript};
+use crate::history::{clear_work_of_dead_runs, file_check, heard_is_intact, Record, Transcript};
 use crate::replace_file::{is_side_file, move_to_free_name, step};
 
 /// Files on their way out have a name of their own, so that no other program
@@ -142,10 +142,16 @@ fn remove_if_unchanged(path: &Path, check: &str) -> io::Result<bool> {
     Ok(false)
 }
 
-/// Gives files their name back after a stop on their way out. When the name is
-/// taken, both files stay. The caller holds the session lock.
-pub fn put_back_held_audio(session: &Path) -> io::Result<()> {
+/// Clears up after a run that was stopped: removes its private copies of audio,
+/// and gives files on their way out their name back. When the name is taken,
+/// both files stay. The caller holds the session lock.
+pub fn clean_up_after_a_stop(session: &Path) -> io::Result<()> {
+    clear_work_of_dead_runs(session)?;
     for path in files_in(&audio_dir(session))? {
+        // Half of a copy that `refresh_track_alias` was making.
+        if path.extension().is_some_and(|ext| ext == "copying") {
+            fs::remove_file(&path)?;
+        }
         if let Some(name) = name_of(&path).strip_prefix(ON_ITS_WAY_OUT) {
             match move_to_free_name(&path, &path.with_file_name(name)) {
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
@@ -187,7 +193,7 @@ fn name_of(path: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{put_back_held_audio, remove_if_unchanged};
+    use super::{clean_up_after_a_stop, remove_if_unchanged};
     use crate::history::file_check;
     use std::fs;
 
@@ -207,10 +213,10 @@ mod tests {
         // After a stop, a file on its way out takes no name that is in use.
         let held = audio.join(".removing-mic-001.m4a");
         fs::write(&held, "one").unwrap();
-        put_back_held_audio(&session).unwrap();
+        clean_up_after_a_stop(&session).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "two");
         fs::remove_file(&path).unwrap();
-        put_back_held_audio(&session).unwrap();
+        clean_up_after_a_stop(&session).unwrap();
         assert!(!held.exists());
         assert!(remove_if_unchanged(&path, &check).unwrap());
         assert!(!path.exists() && !held.exists());

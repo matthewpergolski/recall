@@ -44,7 +44,7 @@ impl KeptTranscript {
         let record = old
             .record
             .clone()
-            .filter(|record| record.through_take >= transcribed_take);
+            .filter(|record| old.is_as_written || record.through_take >= transcribed_take);
         let can_read_all = match &record {
             Some(record) => {
                 !record.has_untraced_lines
@@ -99,23 +99,25 @@ impl KeptTranscript {
 
     /// How much later each file is in the transcript than on the clock of this
     /// run. A file that an earlier run found goes where that run put it. The
-    /// others follow after the kept part, as far apart as they are now.
-    pub fn shifts_ms(&self, files: &[AudioFile]) -> Vec<i64> {
+    /// others follow after the kept part, as far apart as they are now. Without
+    /// a clock that both tracks share, each track follows for itself.
+    pub fn shifts_ms(&self, files: &[AudioFile], share_a_clock: bool) -> Vec<i64> {
         let known: Vec<Option<i64>> = files
             .iter()
             .map(|file| Some(self.recorded_start_ms(file)? as i64 - file.start_ms? as i64))
             .collect();
-        let first_new = files
+        let first_new = |track: &str| {
+            let new = files
+                .iter()
+                .zip(&known)
+                .filter(|(file, known)| known.is_none() && (share_a_clock || file.track == track));
+            new.filter_map(|(file, _)| file.start_ms).min().unwrap_or(0)
+        };
+        let after_kept = |track| self.end_ms() as i64 - first_new(track) as i64;
+        files
             .iter()
             .zip(&known)
-            .filter(|(_, known)| known.is_none())
-            .filter_map(|(file, _)| file.start_ms)
-            .min()
-            .unwrap_or(0);
-        let after_kept = self.end_ms() as i64 - first_new as i64;
-        known
-            .into_iter()
-            .map(|known| known.unwrap_or(after_kept))
+            .map(|(file, known)| known.unwrap_or_else(|| after_kept(file.track)))
             .collect()
     }
 
@@ -272,8 +274,15 @@ mod tests {
             found("late", 2, 5_000),
             found("new", 3, 10_000),
         ];
-        assert_eq!(kept.shifts_ms(&files), [9_000, 15_000, 15_000]);
+        assert_eq!(kept.shifts_ms(&files, true), [9_000, 15_000, 15_000]);
         assert_eq!(kept.out_of_order(&files), ["late.m4a"]);
+        // The call starts at zero and the mic after its older file.
+        let call = AudioFile {
+            track: "call",
+            ..found("new call", 3, 0)
+        };
+        let files = [call, found("unheard", 1, 0), found("new", 3, 5_000)];
+        assert_eq!(kept.shifts_ms(&files, false), [20_000, 9_000, 15_000]);
     }
 
     #[test]

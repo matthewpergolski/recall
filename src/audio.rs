@@ -7,7 +7,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::audio_removal::{put_back_held_audio, remove_transcribed_audio, Removal};
+use crate::audio_removal::{clean_up_after_a_stop, remove_transcribed_audio, Removal};
 use crate::history::Transcript;
 use crate::replace_file::replace_file;
 use crate::session::state_dir;
@@ -514,7 +514,7 @@ pub fn maybe_discard_session_audio(
         return Ok(Removal::default());
     }
     let lock = lock_session(session_path)?;
-    put_back_held_audio(session_path)?;
+    clean_up_after_a_stop(session_path)?;
     discard_transcribed_audio(session_path, &lock)
 }
 
@@ -613,6 +613,7 @@ pub struct Decoded {
     pub is_whole: bool,
     /// Every sample of every channel is zero.
     pub is_silent: bool,
+    pub sound_ms: u64,
 }
 
 /// The stated length of an AAC file counts up to four packets of 1024 samples
@@ -655,6 +656,7 @@ pub fn decode_to_the_end(
     Ok(Decoded {
         is_whole,
         is_silent: is_whole && sound.is_silent,
+        sound_ms: ms(sound.samples),
     })
 }
 
@@ -1925,6 +1927,19 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(1));
         assert_eq!(progress.transcribed_take, 1);
         assert_eq!(read_capture_progress(&session).transcribed_take, 1);
+        let _ = fs::remove_dir_all(session);
+    }
+
+    #[test]
+    fn leaving_a_session_clears_up_after_a_stopped_run() {
+        let session = session_with_audio_and_transcript("discard-after-stop", true);
+        let copies = session.join(".recall/work/transcription/run-9/audio");
+        fs::create_dir_all(&copies).unwrap();
+        fs::write(copies.join("mic-001.m4a"), b"mic").unwrap();
+        fs::write(session.join("audio/mic.copying"), b"mi").unwrap();
+        assert!(discards(&session, false, false));
+        assert!(!copies.exists());
+        assert_eq!(fs::read_dir(session.join("audio")).unwrap().count(), 0);
         let _ = fs::remove_dir_all(session);
     }
 

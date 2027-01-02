@@ -4,6 +4,7 @@ use crate::citations::parse_time;
 use crate::transcription::LEFT_OUT_NOTE_START;
 
 const CONVERSATION_HEADING: &str = "## Clean Conversation";
+const EARLY_SECTIONS: [&str; 3] = ["## Combined Timeline", "## Call Audio", "## Microphone"];
 /// How the note begins that names the files with text from earlier versions.
 pub const EARLIER_NOTE_START: &str = "_Earlier text that is not below is in ";
 
@@ -63,7 +64,7 @@ fn conversation_section(transcript: &str) -> Vec<&str> {
         // Early versions put the raw timeline and tracks in sections below it.
         after
             .into_iter()
-            .take_while(|line| !line.starts_with("## "))
+            .take_while(|line| !EARLY_SECTIONS.contains(line))
             .collect()
     }
 }

@@ -16,7 +16,7 @@ use crate::audio::{
     lock_session, mark_audio_transcribed, read_capture_progress, refresh_track_alias,
     segment_take_index, AudioTrack, Decoded, SessionLock,
 };
-use crate::audio_removal::put_back_held_audio;
+use crate::audio_removal::clean_up_after_a_stop;
 use crate::capture_sources::helper_binary;
 use crate::history::{
     check_value, confirm, file_check, publish, save_visible_copy, visible_copies, FileRecord,
@@ -25,7 +25,7 @@ use crate::history::{
 use crate::kept_transcript::{merge, AudioFile, KeptTranscript, NewLine};
 use crate::loudness::{follow, left_over_share, Loudness, Rise, NEAR_LAG_MS, WIDE_LAG_MS};
 use crate::old_transcript::EARLIER_NOTE_START;
-use crate::replace_file::is_side_file;
+use crate::replace_file::{is_side_file, move_to_free_name};
 use crate::session::{
     mark_transcript_ready, read_session_title, resolve_named_or_latest, transcription_dir,
     transcription_work_dir,
@@ -511,7 +511,7 @@ where
     let captured = read_capture_progress(&session_path);
     let (old, run) = {
         let _lock = lock_session(&session_path)?;
-        put_back_held_audio(&session_path)?;
+        clean_up_after_a_stop(&session_path)?;
         let old = Transcript::read(&session_path)?;
         if old.was_stopped {
             confirm(&session_path, old.run)?;
@@ -553,7 +553,7 @@ where
     let mut notes = Vec::new();
     if old.was_stopped {
         notes.push(
-            "The last transcription was stopped before it was done. Its transcript is in place, and this time no audio is deleted."
+            "The last transcription was stopped before it was done. Its transcript is in place, and this transcription deletes no audio."
                 .to_string(),
         );
     }
@@ -662,6 +662,7 @@ where
             &run.heard.join(track.label()),
             options.chunk_seconds,
         )?;
+        let heard_ms = wav_length_ms(&chunks)?;
         mark_stage(
             &format!("{} ffmpeg", track.label()),
             &mut stages,
@@ -770,6 +771,19 @@ where
             }
         }
 
+        let planned_ms = placement.gap_lengths_ms().iter().sum::<u64>()
+            + parts
+                .iter()
+                .filter(|part| part.found.track == track)
+                .map(|part| part.decoded.sound_ms)
+                .sum::<u64>();
+        let has_lost_sound = heard_ms + SOUND_TOLERANCE_MS < planned_ms;
+        if has_lost_sound {
+            notes.push(format!(
+                "Some sound of the {} track did not reach the recognizer. Words may be missing.",
+                track.label()
+            ));
+        }
         if has_lost_words {
             notes.push(format!(
                 "Some words of the {} track have no usable time and are not in the transcript. They are in {}.",
@@ -777,7 +791,7 @@ where
                 run.heard.display()
             ));
         }
-        read_whole.push((track, !has_lost_words));
+        read_whole.push((track, !has_lost_words && !has_lost_sound));
 
         let clean_text = track_text_parts.join("\n");
         let source_label = track_source_label(&audio_segments, track);
@@ -858,7 +872,7 @@ where
 
     let shifts_ms = kept.as_ref().map_or_else(
         || vec![0; timeline.files.len()],
-        |kept| kept.shifts_ms(&timeline.files),
+        |kept| kept.shifts_ms(&timeline.files, timeline.fallback.is_none()),
     );
     for part in &parts {
         if tracks.contains(&part.found.track) && !part.decoded.is_whole {
@@ -937,6 +951,9 @@ where
         format!("## Timeline\n\n{}{}\n", kept_note(&kept), timeline_note),
     );
     let debug_dir = transcription_dir(&session_path);
+    if now.record.is_none() && now.old_text().is_some() {
+        run.keep_older_debug(&debug_dir)?;
+    }
     write_debug_outputs(
         &debug_dir,
         &title,
@@ -950,6 +967,7 @@ where
         },
         &sections,
     )?;
+    let mut keep_audio = options.keep_audio;
     if is_same {
         if let Some(old) = &now.record {
             record = old.clone();
@@ -963,6 +981,7 @@ where
             ));
         }
         if let Some(reason) = published.unconfirmed {
+            keep_audio = true;
             notes.push(format!(
                 "Recall could not make sure that the transcript is on disk ({reason}). No audio was deleted."
             ));
@@ -1000,6 +1019,10 @@ where
         transcript_path: session_path.join("transcript.md"),
         elapsed_secs: elapsed_secs(),
     });
+    let options = &TranscribeOptions {
+        keep_audio,
+        ..options.clone()
+    };
     finish(
         &session_path,
         options,
@@ -1449,8 +1472,22 @@ fn track_source_label(segments: &[PathBuf], track: Track) -> String {
     names.join(" + ")
 }
 
+/// Gives a file a name under which Recall does not read it, such as
+/// `mic-earlier-1.m4a`.
+fn set_aside(alias: &Path) -> io::Result<String> {
+    let stem = alias.file_stem().unwrap_or_default().to_string_lossy();
+    let mut number = 1;
+    loop {
+        let name = format!("{stem}-earlier-{number}.m4a");
+        match move_to_free_name(alias, &alias.with_file_name(&name)) {
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => number += 1,
+            moved => return moved.map(|()| name),
+        }
+    }
+}
+
 /// Brings `mic.m4a` and `call.m4a` up to date. One that may hold the only copy
-/// of some audio stays as it is.
+/// of some audio gets another name.
 fn refresh_published_aliases(
     session_path: &Path,
     tracks: &mut [TrackResult],
@@ -1470,7 +1507,7 @@ fn refresh_published_aliases(
             audio_dir(session_path).join(track.alias_name()),
         );
         let alias = &result.audio_path;
-        let can_replace = !alias.exists()
+        let is_known = !alias.exists()
             || file_check(alias).is_ok_and(|check| {
                 is_there(&check)
                     || record
@@ -1479,11 +1516,18 @@ fn refresh_published_aliases(
                         .any(|copy| copy.check == check && copy.sources.iter().all(is_there))
             });
         let name = track.alias_name();
-        if !can_replace {
-            notes.push(format!(
-                "audio/{name} was not brought up to date, because it may have audio that is nowhere else."
-            ));
-        } else if let Err(error) = refresh_track_alias(session_path, track, &source) {
+        let set_aside = if is_known {
+            Ok(None)
+        } else {
+            set_aside(alias).map(Some)
+        };
+        let refreshed = set_aside.and_then(|moved| {
+            notes.extend(moved.map(|moved| {
+                format!("Recall does not know what is in audio/{name}. It is now audio/{moved}.")
+            }));
+            refresh_track_alias(session_path, track, &source)
+        });
+        if let Err(error) = refreshed {
             notes.push(format!("audio/{name} was not brought up to date: {error}."));
         }
     }
@@ -2253,6 +2297,15 @@ fn find_binary(name: &str) -> Option<PathBuf> {
     env::split_paths(&path)
         .map(|dir| dir.join(name))
         .find(|path| path.exists())
+}
+
+/// How much sound the recognizer gets: 16-bit samples, 16,000 in a second.
+fn wav_length_ms(chunks: &[AudioChunk]) -> io::Result<u64> {
+    let mut bytes = 0;
+    for chunk in chunks {
+        bytes += fs::metadata(&chunk.wav_path)?.len();
+    }
+    Ok(bytes / 32)
 }
 
 fn convert_to_wav_chunks(
@@ -3028,6 +3081,9 @@ fn clean_conversation_markdown(conversation: &Conversation) -> String {
     markdown.push('\n');
     markdown
 }
+
+/// Joining and converting can round the length of a track by less than this.
+const SOUND_TOLERANCE_MS: u64 = 250;
 
 /// The timed lines of a session, with what the audio says about the mic's, and
 /// the lines kept from takes whose audio is gone.

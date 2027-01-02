@@ -66,6 +66,7 @@ Recall never replaces or removes transcript text without an exact copy on disk. 
 
 - `heard/` has the words as the recognizer gave them. Recall saves them before it changes anything. They stay when the run fails later, or when another run was faster.
 - `replaced.md` is the `transcript.md` from before the run.
+- `older-debug/` has the debug output of version 0.7.19 or older, when there was one. It can have words that are nowhere else.
 - `record.json` says which audio files the transcript was made from, and where each one starts.
 
 `.recall/history/current` has the number of the run that `transcript.md` comes from. Recall does not change a run's folder afterwards. A run with the same result as the one before adds nothing. The history is text only, and it grows with each run that changes something.
@@ -89,9 +90,10 @@ When a take has no audio and no lines, the transcription says so.
 - At least one line belongs to it, or every sample of every channel is zero. A line belongs to the file that has the middle of it.
 - Every word the recognizer gave for its track has a usable time.
 - The words are in the history, unchanged, and the new transcript is safely on disk.
+- All of its sound reached the recognizer.
 - The file did not change since Recall read it.
 
-Every other file stays. Recall names it, gives the reason, and says where to delete it yourself. Common reasons: one side said nothing and the microphone heard only the room, `--track` left the file out, or the session was last transcribed by version 0.7.19 or older and has to be transcribed again first.
+Every other file stays. When Recall deletes audio after a transcription, it names each file that stays, gives the reason, and says where to delete it yourself. Until the last take is transcribed, all audio stays. Common reasons: one side said nothing and the microphone heard only the room, `--track` left the file out, or the session was last transcribed by version 0.7.19 or older and has to be transcribed again first.
 
 When a transcription fails or is stopped, the old transcript or the new one is in place, never a mix. The next run puts things in order. If the last run was stopped between its last steps, the next one deletes no audio and says so. With `keep_audio = false`, a recognizer that gives words without times counts as failed.
 
@@ -103,6 +105,9 @@ Limits:
 
 - The raw tracks and the combined timeline in `.recall/transcription/`, and the count of suppressed mic lines, cover only the audio that was read last.
 - When a line runs over the edge of two files and the second one is read again later, a few words can appear twice.
+- When you transcribe the tracks one after the other with `--track`, and the audio of the first is gone, the second run cannot tell echo from speech. Echo from the speakers can then appear twice.
+- When a run is stopped in its last steps and you then change `transcript.md` by hand before the next run, lines of the newest take can appear twice.
+- When `mic.m4a` or `call.m4a` has audio that Recall does not know, it gets a new name, such as `mic-earlier-1.m4a`. Recall does not read or delete it.
 - A file without words is read again each time. If its words come later, they go to its place in the transcript.
 - On a disk that cannot lock files, such as some network disks, Recall deletes no audio.
 - A session folder that two Macs keep in sync through a cloud service is not protected.
