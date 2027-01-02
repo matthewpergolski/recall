@@ -10,7 +10,7 @@ Run this in the Recall checkout:
 uv run scripts/versions.py
 ```
 
-It prints every released version, newest first, with its commit and date. It marks the version that is installed and the one that is checked out. A version is a commit on `origin/main` that changed `version` in `Cargo.toml`. Recall has no tags or GitHub releases yet.
+It prints every released version, newest first, with its commit and date. It marks the version that is installed and the one that is checked out. A version can cover several commits on `origin/main`. The script names the last commit that has that `version` in `Cargo.toml`, so going back to it includes every change of that version. Recall has no tags or GitHub releases yet.
 
 ## Get the commands for one version
 
@@ -50,7 +50,7 @@ recall update
 
 - **Recorded sessions.** They are plain files under your storage folder, and no step here touches them. An older version ignores files it does not know, such as `.recall/timeline/`. Before you use version 0.7.19 or older on a session, copy the whole session folder: those versions drop the lines of takes whose audio is gone. Do not run two versions at once.
 - **Other Macs.** Each Mac has its own checkout and its own installed command. Going back on one Mac changes nothing on another.
-- **GitHub.** `origin/main` stays where it is, so `recall update` on any Mac still installs the newest version. To take a release back for every Mac, the fix is a new commit on `main` that undoes the change (`git revert <commit>`, then a normal push). Do not rewrite `main`'s history for this.
+- **GitHub.** `origin/main` stays where it is, so `recall update` on any Mac still installs the newest version. To take a release back for every Mac, undo the change on `dev` (`git revert <commit>`) through a pull request with the next version number. Then release `dev` after Matthew's yes, as "Branches and releases" in `AGENTS.md` says. The release also brings the other work on `dev`. Do not push a revert straight to `main`, and do not rewrite its history.
 - **Your config** at `~/.config/recall/config.toml`. An older version may not know a newer setting.
 
 ## How this was checked

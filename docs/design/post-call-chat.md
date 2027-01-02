@@ -267,7 +267,7 @@ Rejected. A table in Rust stays testable and matches `agent_profile`.
 
 ## Build order
 
-Each source pull request bumps the patch version by 1 against its base and updates `Cargo.lock`. Docs-only commits do not. The check for a source pull request is `./scripts/check.sh`.
+Each source pull request carries the patch version one above `main`, shared by the batch on `dev`, and `Cargo.lock` matches. Docs-only commits need no new version. The check for a source pull request is `./scripts/check.sh`.
 
 ### PR 1. Interactive launch map
 

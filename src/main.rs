@@ -11,8 +11,10 @@ mod kept_transcript;
 mod loudness;
 mod mic_recorder;
 mod old_transcript;
+mod opencode_tools_off;
 mod places;
 mod replace_file;
+mod search;
 mod session;
 mod system_recorder;
 mod terminal;
@@ -80,6 +82,7 @@ fn main() {
     match command.as_deref() {
         Some("start") => run_start(args.collect(), &tui_defaults),
         Some("list") => run_list(args.collect(), &tui_defaults),
+        Some("search") => search::command(args.collect(), tui_defaults.storage_dir),
         Some("places") => run_places(args.collect()),
         Some("show") => run_show(args.collect(), &tui_defaults),
         Some("open") => run_open(args.collect(), &tui_defaults),
@@ -122,6 +125,10 @@ USAGE:
     recall start --title "Design Sync"    Create a local session folder
     recall list                           List the sessions in this folder
     recall list --all                     List the sessions in every folder Recall has used
+    recall search <words>                 Find words in this folder's meetings
+    recall search <words> --all           Find words in every folder Recall has used
+    recall search <words> --storage <path>
+                                          Find words in another sessions folder
     recall places                         Show every sessions folder Recall has used
     recall places forget <path>           Drop a folder from that list (deletes no session)
     recall show latest                    Show the latest session path
@@ -167,6 +174,7 @@ ANALYZE OPTIONS:
     --storage <path>                      Storage directory for latest lookup
     --generation <n>                      Publish only if this take is still current
     --dry-run                             Write analysis prompt without running agent
+    Agents analyze with their tools off: see docs/AGENT_ANALYSIS.md
 
 CHAT OPTIONS:
     recall chat latest [options]

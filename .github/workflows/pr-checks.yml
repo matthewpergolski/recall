@@ -2,7 +2,7 @@ name: PR checks
 
 on:
   push:
-    branches: [main]
+    branches: [main, dev]
   pull_request:
     # edited: validate again after the description changes.
     # synchronize: a new push must still match the Head: line.
@@ -67,29 +67,29 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Compare Cargo.toml with the base
+      - name: Compare Cargo.toml with main
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          # A batch on dev shares one version, one step above main.
+          BASE="origin/main"
+          HEAD_SHA="${{ github.sha }}"
           if [ "${{ github.event_name }}" = "pull_request" ]; then
-            python3 scripts/check_version_bump.py \
-              --base "${{ github.event.pull_request.base.sha }}" \
-              --head "${{ github.event.pull_request.head.sha }}" \
-              --event-file "$GITHUB_EVENT_PATH"
-          else
-            BEFORE="${{ github.event.before }}"
-            HEAD_SHA="${{ github.sha }}"
+            HEAD_SHA="${{ github.event.pull_request.head.sha }}"
+          elif [ "${{ github.ref }}" = "refs/heads/main" ]; then
+            # origin/main is already the pushed commit here.
+            BASE="${{ github.event.before }}"
             ZERO="0000000000000000000000000000000000000000"
-            if [ "$BEFORE" = "$ZERO" ]; then
+            if [ "$BASE" = "$ZERO" ]; then
               echo "version-bump: new ref; nothing to compare"
               exit 0
             fi
-            python3 scripts/check_version_bump.py \
-              --base "$BEFORE" \
-              --head "$HEAD_SHA" \
-              --event-file "$GITHUB_EVENT_PATH"
           fi
+          python3 scripts/check_version_bump.py \
+            --base "$BASE" \
+            --head "$HEAD_SHA" \
+            --event-file "$GITHUB_EVENT_PATH"
 
   python-check-tests:
     if: github.event_name != 'pull_request' || github.event.action != 'edited'
