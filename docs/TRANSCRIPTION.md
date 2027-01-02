@@ -58,22 +58,35 @@ Recall joins the parts back to back, as older versions did, when the start times
 
 ### Takes Without Audio
 
-With `keep_audio = false`, the audio of a take is deleted after it has been transcribed. When you add a take, Recall cannot transcribe the earlier ones again, so it does this:
+Audio can be gone when you transcribe a session again: with `keep_audio = false` Recall deletes it once it is transcribed, and you can delete a file yourself. Recall cannot make those lines again, so it does this:
 
-- It keeps their lines in `transcript.md` unchanged, and the list of left-out mic lines too. Their times do not change, so the times in `meeting.md` stay right.
-- It places the new take after them.
-- It saves where things start in `.recall/timeline/transcript.json`: each take, the end of the last one, and each audio file the transcript was made from. Every transcription writes this file. It holds times and file names only.
+- It keeps the lines of each deleted file in `transcript.md` unchanged, and the list of left-out mic lines too. This works for each file, so a deleted call track or a deleted middle take keeps its lines. Their times do not change, so the times in `meeting.md` stay right.
+- It transcribes a file that is still there again, and replaces that file's lines.
+- It places a new take after everything the transcript covers.
+- It saves where things start in `.recall/timeline/transcript.json`: the last take, where it ends, and the name, size, and start of each audio file, and whether its words are in the transcript. It also holds a check value that shows whether `transcript.md` was changed since. It holds no words.
 
-A take that still has its audio is transcribed again as before, and its lines are replaced, not doubled.
+Some text cannot be placed. Recall then saves the whole earlier transcript beside the new one, as `transcript-earlier-1.md` (then `-2`, and so on). The new `transcript.md` names that file under its header, and the transcription prints a note. This also happens with `keep_audio = true`. It happens when:
 
-A session transcribed before version 0.7.20 has no `transcript.json`. When none of its transcribed takes has audio, every line stays and the new take starts one second after the last line ends. Otherwise Recall transcribes the audio that is there, as older versions did.
+- You changed `transcript.md` by hand, and the new transcript lacks a line of yours.
+- The session has no usable `transcript.json`, and the new transcript lacks an earlier line. Recall before version 0.7.20 wrote none, and the file can be damaged.
+- `keep_audio` is false, and the new run found no words where the earlier transcript has a line.
 
-When a transcription fails, or the new transcript cannot be written, the old `transcript.md` stays whole and the new audio is not deleted.
+When there is no usable `transcript.json` and none of the transcribed takes has audio, every line stays, and the new take starts one second after the last line ends.
+
+Recall deletes an audio file only when `transcript.json` says its words are in the transcript. These files stay, and the transcription names the readable ones:
+
+- A file in which the recognizer found no words, unless the file is silent or has only the sound of the room.
+- A track you left out with `--track`.
+- A file that `ffmpeg` cannot read.
+- A take that ended while the transcription ran.
+- Audio of a session that was last transcribed before version 0.7.20, until you transcribe it again.
+
+When a transcription fails, or the new transcript cannot be written, the old `transcript.md` stays whole and the new audio is not deleted. With `keep_audio = false`, a recognizer that gives words without times counts as failed.
 
 Limits:
 
 - The raw tracks and the combined timeline in `.recall/transcription/`, and the count of suppressed mic lines, cover only the audio that was transcribed last.
-- Deleting the audio of one take by hand, while an earlier take still has its audio, loses that take's lines at the next transcription.
+- A line that runs from a file that is still there into a deleted one can appear twice.
 - Lines that an older version already erased cannot be brought back.
 
 ## Multi-Hour Calls

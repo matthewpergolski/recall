@@ -667,6 +667,9 @@ fn run_transcribe(args: Vec<String>, tui_defaults: &TuiOptions) {
                     track.audio_path.display()
                 );
             }
+            for note in result.notes {
+                println!("  Note: {note}");
+            }
         }
         Err(error) => {
             eprintln!("Transcription failed: {error}");
@@ -1281,6 +1284,7 @@ fn parse_transcribe_options(
         require_apple,
         generation,
         keep_audio: tui_defaults.keep_audio,
+        session_is_open: false,
     })
 }
 

@@ -7,7 +7,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::replace_file::replace_file;
 use crate::session::state_dir;
+use crate::transcript_timeline::TranscriptTimeline;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AudioTrack {
@@ -304,7 +306,8 @@ fn write_capture_progress_unlocked(
         progress.transcribed_take,
         progress.completed_take
     );
-    fs::write(&path, serde_json::to_string_pretty(&progress)?)?;
+    // Without this file the next take would get the number of an earlier one.
+    replace_file(&path, &serde_json::to_string_pretty(&progress)?)?;
     Ok(progress)
 }
 
@@ -329,9 +332,16 @@ pub fn lock_session_publish(session_path: &Path) -> io::Result<SessionPublishLoc
                 return Ok(SessionPublishLock { path });
             }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                if lock_holder_is_dead(&path) {
-                    let _ = fs::remove_file(&path);
-                    continue;
+                let holder = fs::read_to_string(&path).unwrap_or_default();
+                // The holder makes the file first and then writes its id.
+                let is_just_made = holder.is_empty()
+                    && fs::metadata(&path)
+                        .and_then(|file| file.modified())
+                        .is_ok_and(|made| {
+                            made.elapsed().is_ok_and(|age| age < Duration::from_secs(5))
+                        });
+                if !is_just_made && lock_contents_holder_is_dead(&holder) {
+                    remove_lock_if_identity_matches(&path, &holder);
                 }
                 if Instant::now() >= deadline {
                     return Err(io::Error::new(
@@ -407,7 +417,13 @@ pub fn next_take_index(session_path: &Path) -> u32 {
         .max()
         .unwrap_or(0);
     let from_progress = read_capture_progress(session_path).take_count;
-    let max_numbered = max_numbered.max(from_progress);
+    // capture.json can be lost. The transcript still covers its takes.
+    let from_transcript = TranscriptTimeline::read(session_path)
+        .ok()
+        .flatten()
+        .map_or(0, |saved| saved.through_take)
+        .max(u32::from(session_has_successful_transcript(session_path)));
+    let max_numbered = max_numbered.max(from_progress).max(from_transcript);
     if max_numbered > 0 {
         return max_numbered + 1;
     }
@@ -448,18 +464,25 @@ pub struct AudioRetention {
 
 pub fn session_has_successful_transcript(session_path: &Path) -> bool {
     let path = session_path.join("transcript.md");
-    let Ok(contents) = fs::read_to_string(path) else {
-        return false;
-    };
-    let trimmed = contents.trim();
-    !trimmed.is_empty() && !contents.contains("Transcript will appear here after audio capture")
+    fs::read_to_string(path).is_ok_and(|contents| transcript_is_successful(&contents))
 }
 
-pub fn mark_audio_transcribed(session_path: &Path) -> io::Result<CaptureProgress> {
+/// False for the text a new session starts with.
+pub fn transcript_is_successful(contents: &str) -> bool {
+    !contents.trim().is_empty()
+        && !contents.contains("Transcript will appear here after audio capture")
+}
+
+/// `finished_take` is the last take that was finished when the transcription
+/// started. A later one is not in the transcript.
+pub fn mark_audio_transcribed(
+    session_path: &Path,
+    finished_take: u32,
+) -> io::Result<CaptureProgress> {
     let mut progress = read_capture_progress(session_path);
-    // take_count moves as soon as the next take starts. That take has no
-    // transcript yet, so only a finished take counts as transcribed.
-    progress.transcribed_take = progress.transcribed_take.max(progress.completed_take);
+    progress.transcribed_take = progress
+        .transcribed_take
+        .max(finished_take.min(progress.completed_take));
     // Caller (transcribe) already holds SessionPublishLock; do not reacquire.
     write_capture_progress_unlocked(session_path, progress)
 }
@@ -486,26 +509,48 @@ pub fn maybe_discard_session_audio(
     if retention.keep_audio || retention.is_recording || retention.is_open_session {
         return Ok(false);
     }
-    if !transcript_covers_latest_take(session_path) {
-        return Ok(false);
-    }
-    discard_audio_files(session_path)
+    // A transcription that is about to write counts on the audio it found.
+    let _lock = lock_session_publish(session_path)?;
+    discard_transcribed_audio(session_path)
 }
 
-fn discard_audio_files(session_path: &Path) -> io::Result<bool> {
+/// Deletes the audio files whose words are in the transcript, and no others.
+/// The caller holds the publish lock.
+pub fn discard_transcribed_audio(session_path: &Path) -> io::Result<bool> {
     let dir = audio_dir(session_path);
-    if !dir.is_dir() {
+    if !dir.is_dir() || !transcript_covers_latest_take(session_path) {
         return Ok(false);
     }
-    let mut removed = false;
-    for entry in fs::read_dir(&dir)? {
-        let path = entry?.path();
-        if path.is_file() && path.extension().is_some_and(|ext| ext == "m4a") {
-            fs::remove_file(&path)?;
-            removed = true;
+    let Some(saved) = TranscriptTimeline::read(session_path)? else {
+        return Ok(false);
+    };
+    let is_in_transcript = |path: &Path| {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        fs::metadata(path).is_ok_and(|file| {
+            saved
+                .files
+                .iter()
+                .any(|record| record.in_transcript && record.is(&name, file.len()))
+        })
+    };
+    let mut aliases = Vec::new();
+    let mut files = Vec::new();
+    for track in [AudioTrack::Mic, AudioTrack::Call] {
+        let numbered = discover_numbered_segments(&dir, track, None);
+        let alias = dir.join(track.alias_name());
+        // Beside numbered files the alias is a copy of them.
+        if alias.is_file()
+            && (is_in_transcript(&alias) || numbered.iter().any(|path| is_in_transcript(path)))
+        {
+            aliases.push(alias);
         }
+        files.extend(numbered.into_iter().filter(|path| is_in_transcript(path)));
     }
-    Ok(removed)
+    // Copies first: one that is left alone would be taken for a new recording.
+    for path in aliases.iter().chain(&files) {
+        fs::remove_file(path)?;
+    }
+    Ok(!aliases.is_empty() || !files.is_empty())
 }
 
 pub fn earlier_takes_are_transcript_only(session_path: &Path) -> bool {
@@ -895,6 +940,7 @@ mod tests {
         session_folder_is_sticky, usable_audio_segments, write_capture_progress, AudioRetention,
         AudioTrack, CaptureProgress, MAX_HELPER_RESTARTS,
     };
+    use crate::transcript_timeline::record_as_transcribed;
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -1117,7 +1163,7 @@ mod tests {
         )
         .unwrap();
 
-        let progress = mark_audio_transcribed(&session).unwrap();
+        let progress = mark_audio_transcribed(&session, 1).unwrap();
         assert_eq!(progress.transcribed_take, 1);
 
         write_capture_progress(
@@ -1686,6 +1732,7 @@ mod tests {
                 },
             )
             .unwrap();
+            record_as_transcribed(&session, 1);
         } else {
             fs::write(
                 session.join("transcript.md"),
@@ -1821,6 +1868,17 @@ mod tests {
             },
         )
         .unwrap();
+        // The count alone does not say that the new files were read.
+        let leave = AudioRetention {
+            keep_audio: false,
+            is_recording: false,
+            is_open_session: false,
+        };
+        assert!(maybe_discard_session_audio(&session, leave).unwrap());
+        assert!(audio.join("mic-002.m4a").exists());
+        assert!(!audio.join("mic-001.m4a").exists());
+
+        record_as_transcribed(&session, 2);
         assert!(maybe_discard_session_audio(
             &session,
             AudioRetention {
@@ -1851,7 +1909,7 @@ mod tests {
         .unwrap();
         let _lock = lock_session_publish(&session).unwrap();
         let started = Instant::now();
-        let progress = mark_audio_transcribed(&session).unwrap();
+        let progress = mark_audio_transcribed(&session, 1).unwrap();
         assert!(started.elapsed() < Duration::from_secs(1));
         assert_eq!(progress.transcribed_take, 1);
         assert_eq!(read_capture_progress(&session).transcribed_take, 1);
@@ -1893,6 +1951,36 @@ mod tests {
         )
         .unwrap();
         assert_eq!(next_take_index(&session), 2);
+        let _ = fs::remove_dir_all(session);
+    }
+
+    #[test]
+    fn a_lost_capture_progress_does_not_number_a_take_again() {
+        let session = session_with_audio_and_transcript("lost-progress", true);
+        fs::remove_file(crate::audio::capture_progress_path(&session)).unwrap();
+        for name in ["mic-001.m4a", "call-001.m4a"] {
+            fs::remove_file(session.join("audio").join(name)).unwrap();
+        }
+        record_as_transcribed(&session, 4);
+        assert_eq!(next_take_index(&session), 5);
+        // A session from before the timeline: its transcript has one take.
+        fs::remove_dir_all(session.join(".recall/timeline")).unwrap();
+        assert_eq!(next_take_index(&session), 2);
+        let _ = fs::remove_dir_all(session);
+    }
+
+    #[test]
+    fn a_publish_lock_without_its_id_yet_is_not_taken_over() {
+        let session = unique_session_dir("young-lock");
+        drop(lock_session_publish(&session).unwrap());
+        let path = crate::session::state_dir(&session).join("publish.lock");
+        fs::write(&path, "").unwrap();
+        let waiting = session.clone();
+        let waiter = std::thread::spawn(move || drop(lock_session_publish(&waiting).unwrap()));
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(path.exists() && !waiter.is_finished());
+        fs::remove_file(&path).unwrap();
+        waiter.join().unwrap();
         let _ = fs::remove_dir_all(session);
     }
 }

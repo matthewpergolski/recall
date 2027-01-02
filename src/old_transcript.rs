@@ -1,22 +1,28 @@
 //! Reads the lines back out of a `transcript.md` that Recall wrote.
 
-use std::fs;
-use std::io;
-use std::path::Path;
+use std::collections::HashSet;
 
 use crate::citations::parse_time;
 use crate::transcription::LEFT_OUT_NOTE_START;
 
-/// A time on each track. Lines before it stay.
-pub struct Cut {
-    pub call_ms: u64,
-    pub mic_ms: u64,
-}
+const CONVERSATION_HEADING: &str = "## Clean Conversation";
+/// How the note begins that names the files with text from earlier versions.
+pub const EARLIER_NOTE_START: &str = "_Earlier text that is not below is in ";
 
+#[derive(Debug, Clone, PartialEq)]
 pub struct OldLine {
     pub text: String,
     /// None for text with no time of its own. It belongs to the line above it.
     pub span_ms: Option<(u64, u64)>,
+}
+
+impl OldLine {
+    /// The track the line names, or None when it names neither.
+    pub fn track(&self) -> Option<&'static str> {
+        ["call", "mic"]
+            .into_iter()
+            .find(|track| self.text.contains(&format!("] **{track}:**")))
+    }
 }
 
 /// The lines of `transcript.md`, without the notes Recall writes around them.
@@ -27,28 +33,13 @@ pub struct OldTranscript {
 }
 
 impl OldTranscript {
-    pub fn read(session_path: &Path) -> io::Result<Self> {
-        let path = session_path.join("transcript.md");
-        match fs::read_to_string(&path) {
-            Ok(text) => Ok(Self::parse(&text)),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(error) => Err(io::Error::new(
-                error.kind(),
-                format!(
-                    "could not read the earlier lines in {}: {error}. The transcript was not changed",
-                    path.display()
-                ),
-            )),
-        }
-    }
-
-    fn parse(transcript: &str) -> Self {
+    pub fn parse(transcript: &str) -> Self {
         let mut parsed = Self::default();
         let mut in_left_out = false;
         for line in conversation_section(transcript) {
             if line.starts_with(LEFT_OUT_NOTE_START) {
                 in_left_out = true;
-            } else if !line.trim().is_empty() && !is_written_by_recall(line) {
+            } else if !line.trim().is_empty() && !is_note(line) {
                 let list = if in_left_out {
                     &mut parsed.left_out
                 } else {
@@ -71,52 +62,64 @@ impl OldTranscript {
             .map(|(_, end)| end)
             .max()
     }
-
-    /// The lines that start before the cut.
-    pub fn before(self, cut: &Cut) -> Self {
-        let keep = |lines: Vec<OldLine>| {
-            let mut line_above_is_kept = true;
-            lines
-                .into_iter()
-                .filter(|line| {
-                    if let Some((start, _)) = line.span_ms {
-                        let cut_ms = if line.text.contains("] **call:**") {
-                            cut.call_ms
-                        } else {
-                            cut.mic_ms
-                        };
-                        line_above_is_kept = start < cut_ms;
-                    }
-                    line_above_is_kept
-                })
-                .collect()
-        };
-        Self {
-            conversation: keep(self.conversation),
-            left_out: keep(self.left_out),
-        }
-    }
 }
 
-/// The lines under `## Clean Conversation`, or all of them in a transcript
-/// without that heading.
+/// True when `new` lacks a line of `old` that Recall did not write around the
+/// conversation.
+pub fn leaves_text_out(old: &str, new: &str) -> bool {
+    let new: HashSet<&str> = new.lines().map(str::trim).collect();
+    let (before, after) = split_at_heading(old);
+    before
+        .into_iter()
+        .filter(|line| !is_header(line))
+        .chain(after)
+        .filter(|line| !is_note(line) && !line.starts_with(LEFT_OUT_NOTE_START))
+        .map(str::trim)
+        .any(|line| !line.is_empty() && !new.contains(line))
+}
+
+/// The lines under `## Clean Conversation`, or all but the header in a
+/// transcript without that heading.
 fn conversation_section(transcript: &str) -> Vec<&str> {
-    let mut lines = transcript.lines();
-    if lines.any(|line| line == "## Clean Conversation") {
-        // Early versions put the raw timeline and tracks in sections below it.
-        lines.take_while(|line| !line.starts_with("## ")).collect()
+    let (before, after) = split_at_heading(transcript);
+    if after.is_empty() {
+        before.into_iter().filter(|line| !is_header(line)).collect()
     } else {
-        transcript.lines().collect()
+        // Early versions put the raw timeline and tracks in sections below it.
+        after
+            .into_iter()
+            .take_while(|line| !line.starts_with("## "))
+            .collect()
     }
 }
 
-fn is_written_by_recall(line: &str) -> bool {
+fn split_at_heading(transcript: &str) -> (Vec<&str>, Vec<&str>) {
+    let mut lines = transcript.lines();
+    let before = lines
+        .by_ref()
+        .take_while(|line| *line != CONVERSATION_HEADING)
+        .collect();
+    (before, lines.collect())
+}
+
+/// A line Recall writes above the conversation.
+fn is_header(line: &str) -> bool {
     [
         "# Transcript",
         "Generated by local ",
         "Engine: `",
         "Model: `",
         "Attribution: ",
+        EARLIER_NOTE_START,
+        "Transcript will appear here after audio capture",
+    ]
+    .iter()
+    .any(|start| line.starts_with(start))
+}
+
+/// A line Recall writes among the lines of the conversation.
+fn is_note(line: &str) -> bool {
+    [
         "_Suppressed ",
         "_No conversation lines remain._",
         "_No clean transcript text returned._",

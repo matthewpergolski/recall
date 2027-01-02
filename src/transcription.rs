@@ -1,4 +1,3 @@
-use std::collections::BTreeSet;
 use std::env;
 use std::ffi::OsString;
 use std::fs;
@@ -12,13 +11,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::Deserialize;
 
 use crate::audio::{
-    audio_duration_ms, concat_audio_segments_with_gaps, discover_track_segments,
-    generation_is_current, lock_session_publish, maybe_discard_session_audio,
-    read_capture_progress, refresh_track_alias, segment_take_index, usable_audio_segments,
-    AudioRetention, AudioTrack,
+    audio_dir, audio_duration_ms, concat_audio_segments_with_gaps, discard_transcribed_audio,
+    discover_track_segments, generation_is_current, lock_session_publish, read_capture_progress,
+    refresh_track_alias, segment_take_index, usable_audio_segments, AudioTrack,
 };
 use crate::capture_sources::helper_binary;
-use crate::kept_transcript::KeptTranscript;
+use crate::kept_transcript::{merge, AudioFile, KeptTranscript, NewLine};
 use crate::loudness::{follow, left_over_share, Loudness, Rise, NEAR_LAG_MS, WIDE_LAG_MS};
 use crate::replace_file::replace_file;
 use crate::session::{
@@ -26,7 +24,6 @@ use crate::session::{
     transcription_work_dir,
 };
 use crate::timeline::{part_start_ns, place, Part, TrackPlacement};
-use crate::transcript_timeline::{FileStart, TakeStart, TranscriptTimeline};
 
 pub const TRANSCRIPTION_CHUNK_SECONDS: u64 = 600;
 pub const DEFAULT_PARAKEET_BIN: &str = "parakeet-mlx";
@@ -138,6 +135,8 @@ pub struct TranscribeOptions {
     pub require_apple: bool,
     pub generation: Option<u32>,
     pub keep_audio: bool,
+    /// The session is open on the screen. Its audio goes when the user leaves.
+    pub session_is_open: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -159,6 +158,8 @@ pub struct TranscribeResult {
     pub transcript_path: PathBuf,
     pub tracks: Vec<TrackResult>,
     pub published: bool,
+    /// What the user has to know: text saved elsewhere, audio not deleted.
+    pub notes: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -502,6 +503,8 @@ where
         None => resolve_asr_engine(options)?,
     };
     let title = read_session_title(&session_path)?;
+    // A take that ends while this runs is not in this transcript.
+    let finished_take = read_capture_progress(&session_path).completed_take;
     let work_dir = transcription_work_dir(&session_path);
     fs::create_dir_all(&work_dir)?;
     mark_stage("setup", &mut stages, &mut stage_started);
@@ -532,10 +535,6 @@ where
     let mut segments = Vec::new();
     let mut track_results = Vec::new();
     let mut timeline = TimelinePlan::for_session(&ffmpeg, &session_path, options.generation);
-    // Lines whose audio was deleted cannot be made again. They stay, and the
-    // audio that is left starts after them.
-    let kept = KeptTranscript::find(&session_path, &timeline.takes_with_audio)?;
-    timeline.start_at(kept.length_ms);
     let mut call_loudness = None;
     let mut mic_loudness = None;
     let mut call_audio = None;
@@ -564,11 +563,11 @@ where
         let heard = Loudness::from_audio(&ffmpeg, &audio_path).ok();
         match track {
             Track::Call => {
-                call_loudness = heard;
+                call_loudness = heard.clone();
                 call_audio = Some(audio_path.clone());
             }
             Track::Mic => {
-                mic_loudness = heard;
+                mic_loudness = heard.clone();
                 mic_audio_path = Some(audio_path.clone());
             }
         }
@@ -583,6 +582,7 @@ where
             &mut stage_started,
         );
         let mut track_text_parts = Vec::new();
+        let mut track_has_untimed_text = false;
 
         match engine.kind() {
             TranscriptionEngine::Parakeet => {
@@ -660,22 +660,34 @@ where
         for chunk in &chunks {
             let text = engine.read_text(&chunk.output_base, &chunk.wav_path)?;
             if !text.is_empty() {
-                track_text_parts.push(text);
+                track_text_parts.push(text.clone());
             }
-            segments.extend(
-                read_vtt_segments(
-                    &chunk.output_base,
-                    &chunk.wav_path,
-                    track.label(),
-                    chunk.start_ms + placement.offset_ms,
-                )
-                .unwrap_or_default(),
-            );
+            let timed = read_vtt_segments(
+                &chunk.output_base,
+                &chunk.wav_path,
+                track.label(),
+                chunk.start_ms + placement.offset_ms,
+            )
+            .unwrap_or_default();
+            if timed.is_empty() && !text.is_empty() {
+                // The transcript is made of timed lines, so this text would
+                // not be in it.
+                if !options.keep_audio {
+                    return Err(io::Error::other(format!(
+                        "The recognizer gave words without times for the {} track, so they cannot go into the transcript. The transcript was not changed and no audio was deleted",
+                        track.label()
+                    )));
+                }
+                track_has_untimed_text = true;
+            }
+            segments.extend(timed);
 
             if !options.keep_wav {
                 let _ = fs::remove_file(&chunk.wav_path);
             }
         }
+
+        timeline.mark_heard(track, &segments, heard.as_ref(), track_has_untimed_text);
 
         let clean_text = track_text_parts.join("\n");
         let source_label = track_source_label(&audio_segments, track);
@@ -725,7 +737,7 @@ where
         _ => None,
     };
     mark_stage("compare tracks", &mut stages, &mut stage_started);
-    let mic_audio = MicAudio::measure(
+    let mut mic_audio = MicAudio::measure(
         &segments,
         &timeline,
         mic_loudness.as_ref(),
@@ -736,9 +748,32 @@ where
     if transcription_generation_is_stale(&session_path, options.generation) {
         return Ok(stale_transcribe_result(&session_path));
     }
-    if KeptTranscript::find(&session_path, &timeline.takes_with_audio)? != kept {
-        return Err(io::Error::other(
-            "The earlier transcript changed while this one was being made, so it was left as it is. Transcribe again.",
+    // Lines whose audio is gone cannot be made again. They stay, and the new
+    // lines go where their audio has its place.
+    let mut kept = KeptTranscript::find(&session_path, &timeline.files, options.keep_audio)?;
+    let dropped_as_bleed = clean_conversation_segments(&segments, &mic_audio).bleed;
+    let timeline_note = timeline.note(&segments, dropped_as_bleed);
+    let segments = timeline.move_into_transcript(&kept, segments, &mut mic_audio);
+    let heard: Vec<(u64, u64)> = segments
+        .iter()
+        .map(|segment| (segment.start_ms, segment.end_ms))
+        .collect();
+    let without_note = transcript_markdown(
+        &title,
+        engine.kind(),
+        &engine.model_label(),
+        &Conversation {
+            segments: &segments,
+            audio: &mic_audio,
+            kept: &kept,
+        },
+    );
+    let mut notes = Vec::new();
+    if let Some(name) =
+        kept.save_what_is_left_out(&session_path, &without_note, &heard, options.keep_audio)?
+    {
+        notes.push(format!(
+            "Some earlier text could not be placed in the new transcript. The earlier transcript is in {name}."
         ));
     }
 
@@ -749,15 +784,10 @@ where
     };
     // Debug output only, ahead of the raw tracks: how the tracks were placed,
     // and what the audio said about each mic line.
-    let dropped_as_bleed = clean_conversation_segments(&segments, &mic_audio).bleed;
     sections.insert(0, mic_audio.debug_section(&segments));
     sections.insert(
         0,
-        format!(
-            "## Timeline\n\n{}{}\n",
-            kept_note(&kept),
-            timeline.note(&segments, dropped_as_bleed)
-        ),
+        format!("## Timeline\n\n{}{}\n", kept_note(&kept), timeline_note),
     );
     let transcript_path = session_path.join("transcript.md");
     let debug_dir = transcription_dir(&session_path);
@@ -769,16 +799,21 @@ where
         &conversation,
         &sections,
     )?;
-    // The transcript goes last: until it is replaced, the old one is whole. A
-    // new timeline beside an old transcript does no harm, because both put the
-    // kept lines at the same times.
-    timeline
-        .saved_form(&kept, &session_path)
+    let transcript =
+        transcript_markdown(&title, engine.kind(), &engine.model_label(), &conversation);
+    let new_timeline = kept.timeline(
+        &timeline.files,
+        timeline.through_take(finished_take),
+        &transcript,
+    );
+    // Until the transcript is replaced, the old one is whole. The timeline
+    // goes first and does not yet say that the new lines are in place, so a
+    // stop in between leaves audio that no one may delete.
+    new_timeline
+        .before_transcript(&session_path)?
         .write(&session_path)?;
-    replace_file(
-        &transcript_path,
-        &transcript_markdown(&title, engine.kind(), &engine.model_label(), &conversation),
-    )?;
+    replace_file(&transcript_path, &transcript)?;
+    new_timeline.write(&session_path)?;
     mark_stage("write outputs", &mut stages, &mut stage_started);
     write_transcription_timing(
         &debug_dir,
@@ -788,7 +823,7 @@ where
         started.elapsed(),
     )?;
     mark_transcript_ready(&session_path)?;
-    let _ = crate::audio::mark_audio_transcribed(&session_path);
+    let _ = crate::audio::mark_audio_transcribed(&session_path, finished_take);
     refresh_published_aliases(&session_path, &track_results)?;
 
     progress(TranscriptionProgress::Finished {
@@ -797,14 +832,24 @@ where
     });
 
     if !options.keep_audio {
-        let _ = maybe_discard_session_audio(
-            &session_path,
-            AudioRetention {
-                keep_audio: false,
-                is_recording: false,
-                is_open_session: false,
-            },
-        );
+        if !options.session_is_open {
+            // This function holds the publish lock.
+            let _ = discard_transcribed_audio(&session_path);
+        }
+        let not_in_transcript: Vec<&str> = new_timeline
+            .files
+            .iter()
+            .filter(|record| {
+                !record.in_transcript && audio_dir(&session_path).join(&record.file).exists()
+            })
+            .map(|record| record.file.as_str())
+            .collect();
+        if !not_in_transcript.is_empty() {
+            notes.push(format!(
+                "The transcript has no words from {}, so this audio is not deleted.",
+                not_in_transcript.join(", ")
+            ));
+        }
     }
 
     Ok(TranscribeResult {
@@ -812,6 +857,7 @@ where
         transcript_path,
         tracks: track_results,
         published: true,
+        notes,
     })
 }
 
@@ -828,6 +874,7 @@ fn stale_transcribe_result(session_path: &Path) -> TranscribeResult {
         session_path: session_path.to_path_buf(),
         tracks: Vec::new(),
         published: false,
+        notes: Vec::new(),
     }
 }
 
@@ -855,46 +902,48 @@ struct TimelinePlan {
     /// Where each mic part begins and ends in the mic track's own audio.
     /// Empty when the parts could not be measured.
     mic_part_spans: Vec<(u64, u64)>,
-    takes_with_audio: BTreeSet<u32>,
-    files: Vec<PlacedFile>,
-}
-
-/// An audio file on the shared timeline. The end is unknown when ffmpeg gave
-/// no duration.
-struct PlacedFile {
-    name: String,
-    take: u32,
-    start_ms: u64,
-    end_ms: Option<u64>,
+    /// Every readable audio file, on both tracks.
+    files: Vec<AudioFile>,
 }
 
 /// A readable audio file, with its length when ffmpeg gives one.
 struct MeasuredFile {
     path: PathBuf,
     take: u32,
+    bytes: u64,
     duration_ms: Option<u64>,
 }
 
-/// Where each file of a track starts. Stops after a file of unknown length:
-/// where the next one starts is not known.
-fn placed_files(files: &[MeasuredFile], placement: &TrackPlacement) -> Vec<PlacedFile> {
+/// Where each file of a track starts. After a file of unknown length, where the
+/// next one starts is not known.
+fn placed_files(
+    files: &[MeasuredFile],
+    track: Track,
+    placement: &TrackPlacement,
+) -> Vec<AudioFile> {
     let gaps_ms = placement.gap_lengths_ms();
     let mut placed = Vec::new();
     let mut next_start = Some(placement.offset_ms);
     for (index, file) in files.iter().enumerate() {
-        let Some(start_ms) = next_start else { break };
-        let end_ms = file.duration_ms.map(|duration| start_ms + duration);
+        let start_ms = next_start;
+        let end_ms = start_ms
+            .zip(file.duration_ms)
+            .map(|(start, duration)| start + duration);
         next_start = end_ms.map(|end| end + gaps_ms.get(index).copied().unwrap_or(0));
-        placed.push(PlacedFile {
+        placed.push(AudioFile {
             name: file
                 .path
                 .file_name()
                 .unwrap_or_default()
                 .to_string_lossy()
                 .into_owned(),
+            track: track.label(),
             take: file.take,
+            bytes: file.bytes,
             start_ms,
             end_ms,
+            has_lines: false,
+            is_quiet: false,
         });
     }
     placed
@@ -926,6 +975,7 @@ impl TimelinePlan {
                 .into_iter()
                 .map(|path| MeasuredFile {
                     take: segment_take_index(&path).unwrap_or(1),
+                    bytes: fs::metadata(&path).map_or(0, |file| file.len()),
                     duration_ms: audio_duration_ms(ffmpeg, &path),
                     path,
                 })
@@ -967,15 +1017,10 @@ impl TimelinePlan {
                 Some(reason),
             ),
         };
-        let mut files = placed_files(&call_files, &call);
-        files.extend(placed_files(&mic_files, &mic));
+        let mut files = placed_files(&call_files, Track::Call, &call);
+        files.extend(placed_files(&mic_files, Track::Mic, &mic));
         Self {
             mic_part_spans: part_spans(&mic_durations, &mic.gap_lengths_ms()),
-            takes_with_audio: call_files
-                .iter()
-                .chain(&mic_files)
-                .map(|file| file.take)
-                .collect(),
             files,
             call,
             mic,
@@ -983,49 +1028,86 @@ impl TimelinePlan {
         }
     }
 
-    /// Moves everything later, to make room for lines kept from before.
-    fn start_at(&mut self, start_ms: u64) {
-        self.call.shift(start_ms);
-        self.mic.shift(start_ms);
+    /// Notes in which takes of a track lines were found, and which files have
+    /// nothing in them to find.
+    fn mark_heard(
+        &mut self,
+        track: Track,
+        segments: &[TranscriptSegment],
+        loudness: Option<&Loudness>,
+        has_untimed_text: bool,
+    ) {
+        let takes: Vec<u32> = segments
+            .iter()
+            .filter(|segment| segment.track == track.label())
+            .filter_map(|segment| Some(self.files[self.file_of(segment)?].take))
+            .collect();
+        let offset_ms = self.placement(track).offset_ms;
         for file in &mut self.files {
-            file.start_ms += start_ms;
-            file.end_ms = file.end_ms.map(|end| end + start_ms);
+            if file.track == track.label() && !has_untimed_text {
+                file.has_lines = takes.contains(&file.take);
+                file.is_quiet = loudness.zip(file.start_ms.zip(file.end_ms)).is_some_and(
+                    |(loudness, (start, end))| {
+                        loudness.never_stands_out(start - offset_ms, end - offset_ms)
+                    },
+                );
+            }
         }
     }
 
-    /// What is saved for later runs: the kept takes, then the ones placed here.
-    fn saved_form(&self, kept: &KeptTranscript, session_path: &Path) -> TranscriptTimeline {
-        let progress = read_capture_progress(session_path);
-        let placed_takes = self.takes_with_audio.iter().filter_map(|take| {
-            let of_take = self.files.iter().filter(|file| file.take == *take);
-            Some(TakeStart {
-                take: *take,
-                start_ms: of_take.map(|file| file.start_ms).min()?,
-            })
-        });
-        TranscriptTimeline {
-            through_take: self
-                .takes_with_audio
-                .last()
-                .copied()
-                .unwrap_or(0)
-                .max(progress.completed_take)
-                .max(progress.transcribed_take),
-            end_ms: self
-                .files
+    /// The audio file a line begins in.
+    fn file_of(&self, segment: &TranscriptSegment) -> Option<usize> {
+        let on_track = || {
+            self.files
                 .iter()
-                .filter_map(|file| file.end_ms)
-                .fold(kept.length_ms, u64::max),
-            takes: kept.takes.iter().cloned().chain(placed_takes).collect(),
-            files: self
-                .files
-                .iter()
-                .map(|file| FileStart {
-                    file: file.name.clone(),
-                    start_ms: file.start_ms,
+                .enumerate()
+                .filter(|(_, file)| file.track == segment.track && file.start_ms.is_some())
+        };
+        on_track()
+            .take_while(|(_, file)| file.start_ms <= Some(segment.start_ms))
+            .last()
+            .or_else(|| on_track().next())
+            .map(|(index, _)| index)
+    }
+
+    /// The lines at their times in the transcript, and what the audio says
+    /// about each with them.
+    fn move_into_transcript(
+        &self,
+        kept: &KeptTranscript,
+        segments: Vec<TranscriptSegment>,
+        mic_audio: &mut MicAudio,
+    ) -> Vec<TranscriptSegment> {
+        let mut measured = std::collections::HashMap::new();
+        let moved = segments
+            .into_iter()
+            .filter_map(|segment| {
+                // Every line has a file, except when no file could be placed.
+                let file = self.file_of(&segment).unwrap_or(usize::MAX);
+                let start_ms = kept.in_transcript_ms(file, segment.start_ms)?;
+                let end_ms = kept.in_transcript_ms(file, segment.end_ms)?;
+                if segment.track == "mic" {
+                    if let Some(line) = mic_audio.lines.get(&(segment.start_ms, segment.end_ms)) {
+                        measured.insert((start_ms, end_ms), *line);
+                    }
+                }
+                Some(TranscriptSegment {
+                    start_ms,
+                    end_ms,
+                    ..segment
                 })
-                .collect(),
-        }
+            })
+            .collect();
+        mic_audio.lines = measured;
+        moved
+    }
+
+    /// The last take this transcript covers.
+    fn through_take(&self, finished_take: u32) -> u32 {
+        self.files
+            .iter()
+            .map(|file| file.take)
+            .fold(finished_take, u32::max)
     }
 
     fn placement(&self, track: Track) -> &TrackPlacement {
@@ -1078,13 +1160,12 @@ impl TimelinePlan {
 
 /// Says in the debug transcript that it covers only part of the session.
 fn kept_note(kept: &KeptTranscript) -> String {
-    if kept.length_ms == 0 && kept.is_empty() {
+    if kept.is_empty() {
         return String::new();
     }
     format!(
-        "The audio of earlier takes is gone. Their {} lines were kept as they were, and the audio transcribed here starts at {}.\n\n",
+        "{} lines come from audio that is gone. They were kept as they were. The times in the next paragraph count from the start of the audio that is left.\n\n",
         kept.lines.len() + kept.left_out.len(),
-        format_timestamp(kept.length_ms),
     )
 }
 
@@ -2550,8 +2631,9 @@ fn transcript_markdown(
 ) -> String {
     let clean_timeline = clean_conversation_markdown(conversation);
     format!(
-        "# Transcript: {title}\n\n{}\n\n{}",
+        "# Transcript: {title}\n\n{}\n\n{}{}",
         transcript_header(engine, model_label),
+        conversation.kept.earlier_note(),
         if clean_timeline.is_empty() {
             "_No clean transcript text returned._\n"
         } else {
@@ -2620,17 +2702,25 @@ fn clean_conversation_markdown(conversation: &Conversation) -> String {
     if clean_segments.is_empty() && kept.lines.is_empty() {
         markdown.push_str("_No conversation lines remain._\n");
     }
-    for line in &kept.lines {
-        markdown.push_str(&format!("{line}\n"));
-    }
-    for segment in clean_segments {
-        markdown.push_str(&format!(
-            "- [{} - {}] **{}:** {}\n",
+    let new_line = |segment: TranscriptSegment, speaker: &str| NewLine {
+        span_ms: (segment.start_ms, segment.end_ms),
+        track: segment.track,
+        text: format!(
+            "- [{} - {}] {speaker}{}",
             format_timestamp(segment.start_ms),
             format_timestamp(segment.end_ms),
-            segment.track,
             segment.text
-        ));
+        ),
+    };
+    let new_lines = clean_segments
+        .into_iter()
+        .map(|segment| {
+            let speaker = format!("**{}:** ", segment.track);
+            new_line(segment, &speaker)
+        })
+        .collect();
+    for line in merge(&kept.lines, new_lines) {
+        markdown.push_str(&format!("{line}\n"));
     }
 
     if suppressed_count > 0 {
@@ -2643,7 +2733,14 @@ fn clean_conversation_markdown(conversation: &Conversation) -> String {
             markdown.push_str("s caused by speaker bleed._\n");
         }
     }
-    let left_out_count = kept.left_out.len() + left_out.len();
+    let left_out = merge(
+        &kept.left_out,
+        left_out
+            .into_iter()
+            .map(|segment| new_line(segment, ""))
+            .collect(),
+    );
+    let left_out_count = left_out.len();
     if left_out_count > 0 {
         // Listed, not only counted: a very quiet voice measures the same as
         // words made up from room noise, and nothing should vanish unseen.
@@ -2652,16 +2749,8 @@ fn clean_conversation_markdown(conversation: &Conversation) -> String {
         markdown.push_str(&format!(
             "\n{LEFT_OUT_NOTE_START}{left_out_count} mic {lines} with no speech under them. Most likely the recognizer made the words up from room noise; a very quiet voice is the other possibility:_\n\n"
         ));
-        for line in &kept.left_out {
+        for line in &left_out {
             markdown.push_str(&format!("{line}\n"));
-        }
-        for segment in &left_out {
-            markdown.push_str(&format!(
-                "- [{} - {}] {}\n",
-                format_timestamp(segment.start_ms),
-                format_timestamp(segment.end_ms),
-                segment.text
-            ));
         }
     }
 
@@ -3359,6 +3448,7 @@ mod tests {
             require_apple: false,
             generation: None,
             keep_audio: true,
+            session_is_open: false,
         };
         assert!(super::apple_failure_can_fall_back(&options, &error));
         // `--engine apple` asked for Apple and nothing else.
@@ -3659,12 +3749,16 @@ mod tests {
             mic_line(23_000, 24_000, "you."),
         ];
         let audio = mic_audio(&[((23_000, 24_000), super::AudioVerdict::NoSpeech)]);
-        let kept = crate::kept_transcript::KeptTranscript {
-            lines: vec!["- [00:01.000 - 00:02.000] **call:** an old line".to_string()],
-            left_out: vec!["- [00:03.000 - 00:04.000] bye.".to_string()],
-            length_ms: 20_000,
-            ..Default::default()
+        let old_line = |text: &str, span_ms| crate::old_transcript::OldLine {
+            text: text.to_string(),
+            span_ms: Some(span_ms),
         };
+        let mut kept = crate::kept_transcript::KeptTranscript::default();
+        kept.lines = vec![old_line(
+            "- [00:01.000 - 00:02.000] **call:** an old line",
+            (1_000, 2_000),
+        )];
+        kept.left_out = vec![old_line("- [00:03.000 - 00:04.000] bye.", (3_000, 4_000))];
         let markdown = super::clean_conversation_markdown(&super::Conversation {
             segments: &segments,
             audio: &audio,

@@ -27,5 +27,9 @@ pub fn replace_file(path: &Path, contents: &str) -> io::Result<()> {
             error.kind(),
             format!("could not write {}: {error}", path.display()),
         )
-    })
+    })?;
+    // The move must be on disk before the audio goes too. Some file systems
+    // cannot sync a folder, and the file is already in place.
+    let _ = fs::File::open(folder).and_then(|folder| folder.sync_all());
+    Ok(())
 }
