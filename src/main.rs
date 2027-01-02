@@ -7,6 +7,7 @@ mod config;
 mod doctor_install;
 mod loudness;
 mod mic_recorder;
+mod opencode_tools_off;
 mod places;
 mod search;
 mod session;
@@ -168,6 +169,7 @@ ANALYZE OPTIONS:
     --storage <path>                      Storage directory for latest lookup
     --generation <n>                      Publish only if this take is still current
     --dry-run                             Write analysis prompt without running agent
+    Agents analyze with their tools off: see docs/AGENT_ANALYSIS.md
 
 CHAT OPTIONS:
     recall chat latest [options]

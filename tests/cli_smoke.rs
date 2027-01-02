@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -758,4 +758,440 @@ fn a_dry_run_writes_a_prompt_that_holds_the_notes() {
     );
 
     let _ = fs::remove_dir_all(storage);
+}
+
+/// What a stand-in agent was started with by `recall analyze`.
+struct StandInRun {
+    args: Vec<String>,
+    opencode_config: String,
+    server_query: String,
+    /// The folder that `server_query` was asked in.
+    server_query_folder: String,
+}
+
+/// Runs `recall analyze` with a stand-in for `agent`, set up through
+/// `[analysis.<agent>]` with one user flag, one user variable, and `extra`.
+/// The stand-in also answers OpenCode's `debug config` with `$SAVED_SETTINGS`
+/// and Codex's `mcp list` with `$SAVED_SERVERS`, and Pi's `--version` with
+/// `$PI_VERSION`. `$TOO_OLD` makes it refuse a flag.
+/// A failed analysis returns its output, once it is known the agent never ran.
+#[cfg(unix)]
+fn analyze_with_stand_in(agent: &str, extra: &str) -> Result<StandInRun, String> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = unique_storage(&format!("tools-off-{agent}"));
+    let storage = root.join("sessions");
+    let folder = "2026-06-01_0900-et-standup";
+    make_session(&storage, folder, 300);
+    let session = storage.join(folder);
+    fs::write(
+        session.join("transcript.md"),
+        "# Standup\n\n- [00:01.000 - 00:03.000] **mic:** We should send the deck this week.\n",
+    )
+    .unwrap();
+
+    let stand_in = root.join("stand-in-agent");
+    fs::write(
+        &stand_in,
+        r#"#!/bin/sh
+if [ "$*" = --version ]; then echo "${PI_VERSION-0.68.0}" >&2; exit; fi
+if [ "$1" = debug ]; then printf '%s' "$SAVED_SETTINGS"; exit; fi
+case "$*" in *"mcp list --json") printf '%s' "${SAVED_SERVERS-[]}"; printf '%s\n' "$@" >"$RECORD_DIR/query"; pwd -P >"$RECORD_DIR/query-folder"; exit;; esac
+if [ -n "$TOO_OLD" ]; then echo "error: unexpected argument '--deny' found" >&2; exit 2; fi
+printf '%s\0' "$@" >"$RECORD_DIR/args"
+printf '%s' "$OPENCODE_CONFIG_CONTENT" >"$RECORD_DIR/opencode-config"
+echo '{"summary":"Done","decisions":[],"action_items":[],"questions":[],"followups":[]}'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&stand_in, fs::Permissions::from_mode(0o755)).unwrap();
+
+    fs::create_dir_all(root.join("recall")).unwrap();
+    fs::write(
+        root.join("recall/config.toml"),
+        format!(
+            "[analysis.{agent}]\ncommand = \"{}\"\narg = \"--model\"\narg = \"user-model\"\nenv.RECORD_DIR = \"{}\"\n{extra}",
+            stand_in.display(),
+            root.display(),
+        ),
+    )
+    .unwrap();
+
+    let output = recall()
+        .env("HOME", &root)
+        .env("XDG_CONFIG_HOME", &root)
+        .env_remove("OPENCODE_CONFIG_CONTENT")
+        .arg("analyze")
+        .arg(&session)
+        .args(["--agent", agent])
+        .output()
+        .expect("failed to run recall analyze");
+    if !output.status.success() {
+        assert!(!root.join("args").exists(), "the agent ran");
+        let _ = fs::remove_dir_all(root);
+        return Err(output_text(&output));
+    }
+    assert!(session.join("meeting.md").is_file());
+
+    let args = fs::read_to_string(root.join("args")).unwrap();
+    let run = StandInRun {
+        args: args.split_terminator('\0').map(str::to_string).collect(),
+        opencode_config: fs::read_to_string(root.join("opencode-config")).unwrap(),
+        server_query: fs::read_to_string(root.join("query")).unwrap_or_default(),
+        server_query_folder: fs::read_to_string(root.join("query-folder")).unwrap_or_default(),
+    };
+    assert!(run.args.iter().any(|arg| arg == "user-model"), "{agent}");
+    let _ = fs::remove_dir_all(root);
+    Ok(run)
+}
+
+#[cfg(unix)]
+#[test]
+fn analyze_tools_off_cline() {
+    let run = analyze_with_stand_in("cline", "").unwrap();
+    assert!(
+        run.args
+            .windows(2)
+            .any(|pair| pair == ["--auto-approve", "false"]),
+        "{:?}",
+        &run.args[..run.args.len() - 1]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn analyze_tools_off_pi() {
+    let run = analyze_with_stand_in("pi", "").unwrap();
+    assert!(
+        run.args.iter().any(|arg| arg == "--no-tools"),
+        "{:?}",
+        &run.args[..run.args.len() - 1]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn analyze_tools_off_opencode() {
+    let user = r#"env.OPENCODE_CONFIG_CONTENT = "{"model":"user/model"}"
+env.SAVED_SETTINGS = "{"agent":{"mine":{"model":"saved/model"}}}"
+"#;
+    let run = analyze_with_stand_in("opencode", user).unwrap();
+    let config: serde_json::Value = serde_json::from_str(&run.opencode_config).unwrap();
+    let deny = serde_json::json!({ "***": "deny" });
+    assert_eq!(config["permission"], deny, "{config}");
+    assert_eq!(config["agent"]["build"]["permission"], deny, "{config}");
+    assert_eq!(config["agent"]["mine"]["permission"], deny, "{config}");
+    assert_eq!(config["model"], "user/model", "{config}");
+    // Picking an agent could move the transcript to that agent's model.
+    assert!(config.get("default_agent").is_none(), "{config}");
+}
+
+#[cfg(unix)]
+#[test]
+fn analyze_tools_off_opencode_stops_without_the_saved_settings() {
+    let unreadable = "env.SAVED_SETTINGS = \"warning: not settings\"\n";
+    let error = match analyze_with_stand_in("opencode", unreadable) {
+        Ok(_) => panic!("analysis ran without the saved settings"),
+        Err(error) => error,
+    };
+    assert!(error.contains("transcript was not sent"), "{error}");
+}
+
+#[cfg(unix)]
+fn has_pair(args: &[String], flag: &str, value: &str) -> bool {
+    args.windows(2).any(|pair| pair == [flag, value])
+}
+
+#[cfg(unix)]
+#[test]
+fn analyze_tools_off_grok() {
+    let run = analyze_with_stand_in("grok", "").unwrap();
+    assert!(has_pair(&run.args, "--deny", "*"));
+}
+
+#[cfg(unix)]
+#[test]
+fn analyze_tools_off_claude() {
+    let run = analyze_with_stand_in("claude", "").unwrap();
+    assert!(has_pair(&run.args, "--tools", ""));
+    assert!(has_pair(&run.args, "--disallowedTools", "*"));
+    assert!(run.args.iter().any(|arg| arg == "--strict-mcp-config"));
+}
+
+#[cfg(unix)]
+#[test]
+fn analyze_tools_off_codex() {
+    let user = r#"arg = "--profile"
+arg = "work"
+env.SAVED_SERVERS = "[{"name":"files"},{"name":"web-1"}]"
+"#;
+    let run = analyze_with_stand_in("codex", user).unwrap();
+    for feature in [
+        "shell_tool",
+        "unified_exec",
+        "view_image",
+        "goals",
+        "multi_agent_v2",
+    ] {
+        assert!(has_pair(&run.args, "--disable", feature), "{feature}");
+    }
+    for setting in [
+        "sandbox_mode=\"read-only\"",
+        "web_search=\"disabled\"",
+        "mcp_servers.files.enabled=false",
+        "mcp_servers.web-1.enabled=false",
+    ] {
+        assert!(has_pair(&run.args, "-c", setting), "{setting}");
+    }
+    assert!(run.args.last().unwrap().contains("send the deck"));
+    // A profile can add servers, so the question has to name it too.
+    assert!(
+        run.server_query.contains("--profile\nwork\n"),
+        "{}",
+        run.server_query
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn analyze_tools_off_stops_when_it_cannot_be_sure() {
+    for (agent, extra, words) in [
+        (
+            "codex",
+            "env.SAVED_SERVERS = \"not a list\"\n",
+            "transcript was not sent",
+        ),
+        (
+            "codex",
+            "env.SAVED_SERVERS = \"[{\"name\":\"a.b\"}]\"\n",
+            "transcript was not sent",
+        ),
+        (
+            "pi",
+            "env.PI_VERSION = \"0.67.9\"\n",
+            "needs 0.68.0 or newer",
+        ),
+        (
+            "pi",
+            "env.PI_VERSION = \"unknown\"\n",
+            "transcript was not sent",
+        ),
+        ("grok", "env.TOO_OLD = \"1\"\n", "Update it"),
+        ("claude", "arg = \"--\"\n", "only `--`"),
+    ] {
+        match analyze_with_stand_in(agent, extra) {
+            Ok(_) => panic!("{agent} ran with {extra}"),
+            Err(error) => assert!(error.contains(words), "{agent}: {error}"),
+        }
+    }
+}
+
+/// A profile can add MCP servers, so each way to write it has to reach the
+/// question for their names.
+#[cfg(unix)]
+#[test]
+fn analyze_tools_off_codex_passes_on_a_profile_written_as_one_word() {
+    for word in ["-pwork", "-p=work", "-cprofile=work"] {
+        let run = analyze_with_stand_in("codex", &format!("arg = \"{word}\"\n")).unwrap();
+        assert!(
+            run.server_query.lines().any(|arg| arg == word),
+            "{word}: {}",
+            run.server_query
+        );
+    }
+}
+
+/// Codex lists the servers of a folder only when it is asked inside it.
+#[cfg(unix)]
+#[test]
+fn analyze_tools_off_codex_asks_in_the_folder_it_will_use() {
+    let root = unique_storage("codex-folder");
+    fs::create_dir_all(&root).unwrap();
+    let folder = root.canonicalize().unwrap();
+    let folder = folder.to_str().unwrap();
+    // `cargo test` runs in the folder of the package.
+    let package = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .canonicalize()
+        .unwrap();
+    let relative = package.join("docs");
+    let relative = relative.to_str().unwrap();
+    for (words, expected) in [
+        (vec!["-C", folder], folder),
+        (vec!["--cd", folder], folder),
+        (vec![&format!("-C{folder}")], folder),
+        (vec![&format!("-C={folder}")], folder),
+        (vec![&format!("--cd={folder}")], folder),
+        (vec!["-C", "docs"], relative),
+        (vec!["--cd=docs"], relative),
+        (vec!["--cd=docs", "-C", folder], folder),
+        (vec!["-C", folder, "-Cdocs"], relative),
+        (vec![], package.to_str().unwrap()),
+    ] {
+        let lines: String = words
+            .iter()
+            .map(|word| format!("arg = \"{word}\"\n"))
+            .collect();
+        let run = analyze_with_stand_in("codex", &lines).unwrap();
+        assert_eq!(run.server_query_folder.trim_end(), expected, "{words:?}");
+        for word in &words {
+            assert!(run.args.iter().any(|arg| arg == word), "{words:?}");
+        }
+    }
+    for word in [format!("-C{folder}/missing"), "--cd=missing".to_string()] {
+        let Err(error) = analyze_with_stand_in("codex", &format!("arg = \"{word}\"\n")) else {
+            panic!("{word}: analysis ran");
+        };
+        assert!(
+            error.contains("does not exist. The transcript was not sent."),
+            "{word}: {error}"
+        );
+    }
+    let _ = fs::remove_dir_all(root);
+}
+
+/// Runs `recall analyze` over good notes with an agent that prints `output`.
+/// Returns the notes after it, and whether the command succeeded.
+#[cfg(unix)]
+fn notes_after(agent: &str, output: &str) -> (String, bool) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = unique_storage(&format!("notes-after-{agent}"));
+    make_session(&root, "session", 300);
+    let session = root.join("session");
+    fs::write(
+        session.join("transcript.md"),
+        "# T\n\n- [00:01.000 - 00:03.000] **mic:** Hello.\n",
+    )
+    .unwrap();
+    fs::write(session.join("meeting.md"), "good notes").unwrap();
+    fs::write(root.join("output"), output).unwrap();
+    let stand_in = root.join("stand-in-agent");
+    fs::write(
+        &stand_in,
+        format!(
+            "#!/bin/sh\ncase \"$*\" in --version) echo 0.68.0;; debug*) echo '{{}}';; *'mcp list --json') echo '[]';; *) cat '{}';; esac\n",
+            root.join("output").display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&stand_in, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::create_dir_all(root.join("recall")).unwrap();
+    fs::write(
+        root.join("recall/config.toml"),
+        format!("[analysis.{agent}]\ncommand = \"{}\"\n", stand_in.display()),
+    )
+    .unwrap();
+    let run = recall()
+        .env("HOME", &root)
+        .env("XDG_CONFIG_HOME", &root)
+        .env_remove("OPENCODE_CONFIG_CONTENT")
+        .arg("analyze")
+        .arg(&session)
+        .args(["--agent", agent])
+        .output()
+        .expect("failed to run recall analyze");
+    let notes = fs::read_to_string(session.join("meeting.md")).unwrap();
+    if !run.status.success() {
+        let error = output_text(&run);
+        let (_, raw) = error.split_once("What the agent printed is in ").unwrap();
+        assert_eq!(fs::read_to_string(raw.trim()).unwrap(), output);
+    }
+    let _ = fs::remove_dir_all(root);
+    (notes, run.status.success())
+}
+
+/// What `agent` prints when its messages are `texts`, after the prompt again.
+#[cfg(unix)]
+fn printed_by(agent: &str, texts: &[&str]) -> String {
+    use serde_json::json;
+
+    let prompt = r#"Use this schema: {"summary": "Concise meeting summary.", "title": "Concise"}"#;
+    let events: Vec<serde_json::Value> = match agent {
+        "grok" | "claude" => return json!({ "result": texts.join("\n") }).to_string(),
+        "cline" => std::iter::once(json!({"type": "say", "say": "task", "text": prompt}))
+            .chain(
+                texts
+                    .iter()
+                    .map(|text| json!({"type": "say", "say": "text", "text": text})),
+            )
+            .collect(),
+        "codex" => texts
+            .iter()
+            .map(|text| json!({"type": "item.completed", "item": {"type": "agent_message", "text": text}}))
+            .collect(),
+        "opencode" => texts
+            .iter()
+            .map(|text| json!({"type": "text", "part": {"type": "text", "text": text}}))
+            .collect(),
+        "pi" => std::iter::once(("user", prompt))
+            .chain(texts.iter().map(|text| ("assistant", *text)))
+            .map(|(role, text)| {
+                json!({"type": "message_end", "message": {"role": role, "content": [{"type": "text", "text": text}]}})
+            })
+            .collect(),
+        _ => panic!("{agent}"),
+    };
+    events
+        .iter()
+        .map(|event| format!("{event}\n"))
+        .collect::<String>()
+}
+
+#[cfg(unix)]
+#[test]
+fn a_refusal_never_replaces_good_notes() {
+    let answer = r#"{"summary":"Draft","title":"T"}"#;
+    let refusal = "I could not finish.";
+    let title_only = r#"{"title":"X"}"#;
+    for agent in ["grok", "cline", "codex", "claude", "opencode", "pi"] {
+        let (notes, ok) = notes_after(agent, &printed_by(agent, &[answer]));
+        assert!(ok && notes.contains("Draft"), "{agent}: {notes}");
+        for texts in [&[refusal][..], &[title_only]] {
+            let (notes, ok) = notes_after(agent, &printed_by(agent, texts));
+            assert!(!ok && notes == "good notes", "{agent} {texts:?}: {notes}");
+        }
+    }
+    // These agents print each message, so the last one decides.
+    for agent in ["codex", "opencode", "pi"] {
+        for last in [refusal, title_only] {
+            let (notes, ok) = notes_after(agent, &printed_by(agent, &[answer, last]));
+            assert!(!ok && notes == "good notes", "{agent} {last}: {notes}");
+        }
+    }
+    let thought = serde_json::json!({"type": "item.completed", "item": {"type": "reasoning", "text": answer}});
+    let output = format!("{thought}\n{}", printed_by("codex", &[refusal]));
+    let (notes, ok) = notes_after("codex", &output);
+    assert!(!ok && notes == "good notes", "{notes}");
+}
+
+#[cfg(unix)]
+#[test]
+fn an_answer_needs_a_summary_a_tldr_or_one_item() {
+    let answers = [
+        r#"{"title":"Short","summary":"KEEP"}"#,
+        r#"{"title":"Short","summary":"","decisions":[{"decision":"KEEP"}]}"#,
+        r#"{"title":"Short","summary":null,"action_items":[{"task":"KEEP"}]}"#,
+        r#"{"actionItems":[{"task":""},{"task":"KEEP"}]}"#,
+        r#"{"summary":"","tldr":"KEEP"}"#,
+        r#"{"insights":[{"insight":"KEEP"}]}"#,
+        r#"{"questions":[{"question":"KEEP"}]}"#,
+        r#"{"followups":[{"item":"KEEP"}]}"#,
+    ];
+    let not_answers = [
+        r#"{"title":"Short"}"#,
+        r#"{"title":"Short","summary":" ","tldr":"","decisions":[],"action_items":[],"insights":[],"questions":[],"followups":[]}"#,
+        r#"{"title":"Short","summary":"Concise meeting summary.","tldr":"X","decisions":[{"decision":"X"}]}"#,
+        r#"{"title":"Short","summary":"\n","tldr":" \n","decisions":[{"decision":"","evidence":"","timestamp":""}],"action_items":[{"task":" "}],"insights":[{"insight":"\n"}],"questions":[{"question":" \n "}],"followups":[{"item":""}]}"#,
+        r#"{"actionItems":[{"task":" ","owner":"Name"}]}"#,
+    ];
+    for agent in ["grok", "cline", "codex", "claude", "opencode", "pi"] {
+        for answer in answers {
+            let (notes, ok) = notes_after(agent, &printed_by(agent, &[answer]));
+            assert!(ok && notes.contains("KEEP"), "{agent} {answer}: {notes}");
+        }
+        for text in not_answers {
+            let (notes, ok) = notes_after(agent, &printed_by(agent, &[text]));
+            assert!(!ok && notes == "good notes", "{agent} {text}: {notes}");
+        }
+    }
 }
