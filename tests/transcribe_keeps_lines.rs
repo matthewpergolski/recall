@@ -20,6 +20,7 @@ while [ $# -gt 1 ]; do
     -hide_banner) describe=1 ;;
     concat) list=1 ;;
     f32le) measure=1 ;;
+    pcm_f32le) decode=1 ;;
     -i) input=$2 ;;
   esac
   shift
@@ -29,11 +30,19 @@ if [ -n "$describe" ]; then
   printf '  Duration: 00:%02d:%02d.00, start: 0.000000\n' $((seconds / 60)) $((seconds % 60)) >&2
   exit 1
 fi
+if [ -n "$decode" ] && [ "$last" = - ]; then
+  # Every sample of the file, at 100 in a second.
+  [ -n "$FAKE_DECODE_ERROR" ] && echo 'Error submitting packet to decoder' >&2
+  printf 'RIFF\377\377\377\377WAVEfmt \020\000\000\000\003\000\001\000d\000\000\000\220\001\000\000\004\000\040\000data\377\377\377\377'
+  sample='\1'
+  grep -q '^say [^=]' "$input" || sample='\0'
+  head -c $(($(grep -c '^say ' "$input") * 2000)) /dev/zero | tr '\0' "$sample"
+  exit 0
+fi
 case "$last" in
   -) if [ -n "$measure" ] && [ -n "$FAKE_LEVELS" ]; then cat "$FAKE_LEVELS"; exit; fi
      grep -q '^say ' "$input" && [ -z "$list" ] && case "$input" in *.m4a) exit 0 ;; esac; exit 1 ;;
-  *%05d.wav) [ -n "$FAKE_DECODE_ERROR" ] && echo 'Error submitting packet to decoder' >&2
-    cp "$input" "$(dirname "$last")/chunk-00000.wav" ;;
+  *%05d.wav) cp "$input" "$(dirname "$last")/chunk-00000.wav" ;;
   *) if [ -n "$list" ]; then
        sed "s/^file '\(.*\)'$/\1/" "$input" | while read -r part; do
          case "$part" in
@@ -47,7 +56,8 @@ case "$last" in
 esac
 "#;
 
-/// Words that start with `~` are speech this recognizer does not hear.
+/// Words that start with `~` are speech this recognizer does not hear, and `=`
+/// stands for five seconds in which every sample is zero.
 const FAKE_WHISPER: &str = r#"#!/bin/sh
 [ -n "$FAKE_WHISPER_FAILS" ] && exit 1
 if [ -n "$DURING_TRANSCRIPTION" ]; then
@@ -59,10 +69,10 @@ while [ $# -gt 1 ]; do
   [ "$1" = -of ] && out=$2
   shift
 done
-deaf_to='~'
+deaf_to='[~=]'
 [ -n "$FAKE_WHISPER_MISSES" ] && deaf_to=$FAKE_WHISPER_MISSES
-sed "s/^say $deaf_to.*/say ~/" "$1" >"$out.heard"
-sed -n 's/^say \([^~]\)/\1/p' "$out.heard" >"$out.txt"
+sed "s/^say $deaf_to.*/say ~/" "$1" >"$1.heard"
+sed -n 's/^say \([^~]\)/\1/p' "$1.heard" >"$out.txt"
 [ -n "$FAKE_WHISPER_WRITES_NO_TIMES" ] && exit 0
 awk 'BEGIN { print "WEBVTT\n" }
   /^pause / { t += $2 / 1000 }
@@ -73,7 +83,7 @@ awk 'BEGIN { print "WEBVTT\n" }
     else printf "00:%02d:%02d.000 --> 00:%02d:%02d.500\n", t/60, t%60, (t+4)/60, (t+4)%60
     print substr($0, 5) "\n"
     t += 5
-  }' "$out.heard" >"$out.vtt"
+  }' "$1.heard" >"$out.vtt"
 if [ -n "$AFTER_TRANSCRIPTION" ]; then
   after=$AFTER_TRANSCRIPTION
   unset AFTER_TRANSCRIPTION FAKE_WHISPER_MISSES
@@ -226,21 +236,29 @@ impl Session {
         let mut names: Vec<String> = fs::read_dir(self.path.join("audio"))
             .unwrap()
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            // macOS adds these on a disk such as ExFAT.
+            .filter(|name| !name.starts_with("._"))
             .collect();
         names.sort();
         names
     }
 
-    fn timeline_path(&self) -> PathBuf {
-        self.path.join(".recall/timeline/transcript.json")
+    fn history(&self) -> PathBuf {
+        self.path.join(".recall/history")
+    }
+
+    /// The record of the run that is in place.
+    fn record_path(&self) -> PathBuf {
+        let current = fs::read_to_string(self.history().join("current")).unwrap();
+        self.history().join(current.trim()).join("record.json")
     }
 
     /// The last take, where it ends, and where each audio file starts.
     fn saved_starts(&self) -> (u64, u64, Vec<(String, u64)>) {
         let saved: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(self.timeline_path()).unwrap()).unwrap();
+            serde_json::from_str(&fs::read_to_string(self.record_path()).unwrap()).unwrap();
         let files = saved["files"].as_array().unwrap().iter().map(|file| {
-            assert_eq!(file["in_transcript"], true, "{file}");
+            assert_eq!(file["has_words"], true, "{file}");
             (
                 file["file"].as_str().unwrap().to_string(),
                 file["start_ms"].as_u64().unwrap(),
@@ -321,9 +339,9 @@ fn transcribe_keeps_lines_of_takes_without_audio() {
 }
 
 #[test]
-fn transcribe_keeps_lines_when_no_timeline_was_saved() {
-    let (session, earlier) = Session::two_takes_without_audio("no-timeline", true);
-    let _ = fs::remove_file(session.timeline_path());
+fn transcribe_keeps_lines_when_no_record_was_saved() {
+    let (session, earlier) = Session::two_takes_without_audio("no-record", true);
+    fs::remove_dir_all(session.history()).unwrap();
 
     session.add_take(3, &["Renewal is signed on Friday"], &[], true);
     // One second after the last line ends, at 14.5 s.
@@ -376,29 +394,22 @@ fn transcribe_keeps_lines_when_the_recognizer_fails() {
 
 #[test]
 fn transcribe_keeps_lines_when_a_write_fails() {
-    for blocked in [
-        ".transcript.md.tmp",
-        ".recall/timeline/.transcript.json.tmp",
-    ] {
+    for step in ["fail heard", "fail record"] {
         let (session, earlier) = Session::two_takes_without_audio("write", true);
         let before = session.transcript();
         session.add_take(3, &["Renewal is signed on Friday"], &[], true);
 
-        // A folder in the way of the new file. Unlike a read-only folder, it
-        // stops a test that runs as root too.
-        let obstacle = session.path.join(blocked);
-        fs::create_dir_all(&obstacle).unwrap();
-        let output = session.transcribe_command().output().unwrap();
+        let mut command = session.transcribe_command();
+        let output = command.env("RECALL_TEST_STEP", step).output().unwrap();
         assert!(!output.status.success(), "{}", output_text(&output));
-        assert_eq!(session.transcript(), before, "{blocked}");
-        assert_eq!(session.audio_files(), ["mic-003.m4a"], "{blocked}");
+        assert_eq!(session.transcript(), before, "{step}");
+        assert_eq!(session.audio_files(), ["mic-003.m4a"], "{step}");
 
-        fs::remove_dir(&obstacle).unwrap();
         let expected = with(
             &earlier,
             &["- [00:15.000 - 00:19.500] **mic:** Renewal is signed on Friday"],
         );
-        assert_eq!(session.transcribe(), expected, "{blocked}");
+        assert_eq!(session.transcribe(), expected, "{step}");
     }
 }
 
@@ -591,12 +602,12 @@ fn transcribe_keeps_lines_when_the_recognizer_hears_nothing() {
     session.keep_audio(false);
     fs::write(
         session.root.join("whisper-cli"),
-        FAKE_WHISPER.replace("deaf_to='~'", "deaf_to="),
+        FAKE_WHISPER.replace("deaf_to='[~=]'", "deaf_to="),
     )
     .unwrap();
     session.transcribe();
     for line in [BUDGET, WAREHOUSE, RENEWAL] {
-        assert!(session.all_text().contains(line), "{line}");
+        assert!(session.still_has(line), "{line}");
     }
 }
 
@@ -606,12 +617,12 @@ fn transcribe_keeps_lines_a_second_run_leaves_out() {
     session.keep_audio(false);
     fs::write(
         session.root.join("whisper-cli"),
-        FAKE_WHISPER.replace("deaf_to='~'", "deaf_to=Warehouse"),
+        FAKE_WHISPER.replace("deaf_to='[~=]'", "deaf_to=Warehouse"),
     )
     .unwrap();
     session.transcribe();
     for line in [BUDGET, WAREHOUSE, RENEWAL] {
-        assert!(session.all_text().contains(line), "{line}");
+        assert!(session.still_has(line), "{line}");
     }
 }
 
@@ -633,28 +644,12 @@ fn transcribe_keeps_a_line_a_second_run_misses_inside_a_file() {
     session.keep_audio(false);
     fs::write(
         session.root.join("whisper-cli"),
-        FAKE_WHISPER.replace("deaf_to='~'", "deaf_to=Warehouse"),
+        FAKE_WHISPER.replace("deaf_to='[~=]'", "deaf_to=Warehouse"),
     )
     .unwrap();
     assert_eq!(session.transcribe(), [BUDGET]);
     assert!(session.audio_files().is_empty());
-    assert!(session.all_text().contains(WAREHOUSE));
-}
-
-/// The timeline is written before the transcript. When the transcript then
-/// cannot be written, nothing may say that the new audio is transcribed.
-#[test]
-fn transcribe_keeps_lines_when_it_stops_before_the_transcript_is_replaced() {
-    let (session, _) = Session::two_takes_without_audio("stops", true);
-    take(&session, 3, &["Renewal is signed on Friday"], &[]);
-    fs::create_dir(session.path.join(".transcript.md.tmp")).unwrap();
-    let output = session.transcribe_command().output().unwrap();
-    assert!(!output.status.success(), "{}", output_text(&output));
-    let saved: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(session.timeline_path()).unwrap()).unwrap();
-    let new = saved["files"].as_array().unwrap().last().unwrap();
-    assert_eq!(new["file"], "mic-003.m4a");
-    assert_eq!(new["in_transcript"], false);
+    assert!(session.still_has(WAREHOUSE));
 }
 
 #[test]
@@ -682,10 +677,10 @@ fn transcribe_keeps_lines_when_a_take_number_is_used_again() {
 }
 
 #[test]
-fn transcribe_keeps_lines_when_the_timeline_is_damaged() {
+fn transcribe_keeps_lines_when_the_record_is_damaged() {
     for damaged in ["", "{\"through_take\": 2, \"fi", "[]"] {
         let (session, earlier) = Session::two_takes_without_audio("damaged", true);
-        fs::write(session.timeline_path(), damaged).unwrap();
+        fs::write(session.record_path(), damaged).unwrap();
         take(&session, 3, &["Renewal is signed on Friday"], &[]);
         assert_eq!(
             session.transcribe(),
@@ -694,14 +689,26 @@ fn transcribe_keeps_lines_when_the_timeline_is_damaged() {
                 &["- [00:15.500 - 00:20.000] **mic:** Renewal is signed on Friday"]
             )
         );
+
+        // With the number of the run damaged, the record is still found.
+        let (session, earlier) = Session::two_takes_without_audio("damaged-number", true);
+        fs::write(session.history().join("current"), damaged).unwrap();
+        take(&session, 3, &["Renewal is signed on Friday"], &[]);
+        assert_eq!(
+            session.transcribe(),
+            with(
+                &earlier,
+                &["- [00:15.000 - 00:19.500] **mic:** Renewal is signed on Friday"]
+            )
+        );
     }
 }
 
-/// Recall before 0.7.20 wrote no timeline, so the place of take 2 is not known.
+/// Recall before 0.7.20 kept no records, so the place of take 2 is not known.
 #[test]
 fn transcribe_keeps_lines_it_cannot_place_in_a_second_file() {
     let session = three_takes("no-place");
-    let _ = fs::remove_file(session.timeline_path());
+    fs::remove_dir_all(session.history()).unwrap();
     session.delete_audio("mic-002.m4a");
     for _ in 0..2 {
         session.transcribe();
@@ -835,6 +842,52 @@ impl Session {
         self.path.join("audio").join(name).exists()
     }
 
+    /// Work folders, half-written files, and audio on its way out are all gone.
+    fn assert_nothing_is_left_over(&self) {
+        let work = self.path.join(".recall/work/transcription");
+        let mut left: Vec<PathBuf> = fs::read_dir(work)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        let mut folders = vec![self.path.clone()];
+        while let Some(folder) = folders.pop() {
+            for entry in fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                let is_half = [".tmp", ".old", ".copying"]
+                    .iter()
+                    .any(|end| name.ends_with(end));
+                if is_half || name.starts_with(".removing-") {
+                    left.push(path.clone());
+                }
+                if path.is_dir() {
+                    folders.push(path);
+                }
+            }
+        }
+        assert!(left.is_empty(), "{left:#?}");
+    }
+
+    /// Every file but the debug output, and what is in it.
+    fn snapshot(&self) -> Vec<(PathBuf, Vec<u8>)> {
+        let debug = self.path.join(".recall/transcription");
+        let mut folders = vec![self.path.clone()];
+        let mut files = Vec::new();
+        while let Some(folder) = folders.pop() {
+            for entry in fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() && path != debug {
+                    folders.push(path);
+                } else if path.is_file() {
+                    let content = fs::read(&path).unwrap();
+                    files.push((path, content));
+                }
+            }
+        }
+        files.sort();
+        files
+    }
+
     /// Runs `recall transcribe` with these settings and returns what it says.
     fn transcribe_with(&self, settings: &[(&str, &str)]) -> String {
         let output = self
@@ -859,22 +912,53 @@ impl Session {
     }
 }
 
-/// Review 1. Recall 0.7.19 wrote no timeline.
+/// What Recall 0.7.19 left behind: the transcript, and no record of its audio.
+fn session_of_0_7_19(label: &str) -> Session {
+    let session = Session::new(label);
+    take(&session, 1, &["Budget is the first topic today"], &[]);
+    fs::write(
+        session.path.join("transcript.md"),
+        format!(
+            "# Transcript: Sync\n\nGenerated by local Whisper transcription at Unix time 1798700000.\n\n\
+             Engine: `whisper`\nModel: `ggml-base.en.bin`\n\n## Clean Conversation\n\n{BUDGET}\n\n"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        session.path.join(".recall/state/capture.json"),
+        r#"{"take_count": 1, "completed_take": 1, "elapsed_ms": 0, "transcribed_take": 1}"#,
+    )
+    .unwrap();
+    session
+}
+
+/// Review 1.
 #[test]
 fn review_1_a_second_run_after_an_upgrade_keeps_the_old_take() {
-    let session = Session::new("upgrade-twice");
-    take(&session, 1, &["Budget is the first topic today"], &[]);
-    assert_eq!(session.transcribe(), [BUDGET]);
-    assert!(session.audio_files().is_empty());
-    let _ = fs::remove_dir_all(session.path.join(".recall/timeline"));
-    let _ = fs::create_dir(session.path.join(".recall/timeline"));
-
+    let session = session_of_0_7_19("upgrade-twice");
+    let old = session.transcript();
+    session.delete_audio("mic-001.m4a");
     session.keep_audio(true);
     take(&session, 2, &["Warehouse keys are with Dana"], &[]);
-    for run in 1..=2 {
-        session.transcribe();
-        assert!(session.still_has("Budget is the first topic"), "run {run}");
+    let expected = [
+        BUDGET,
+        // One second after the last old line.
+        "- [00:05.500 - 00:10.000] **mic:** Warehouse keys are with Dana",
+    ];
+    for _ in 0..3 {
+        assert_eq!(session.transcribe(), expected);
+        let copy = fs::read_to_string(session.path.join("transcript-earlier-1.md")).unwrap();
+        assert_eq!(copy, old);
+        assert!(!session.path.join("transcript-earlier-2.md").exists());
     }
+}
+
+/// The audio of 0.7.19 is read again before it may go.
+#[test]
+fn audio_that_an_older_version_transcribed_goes_after_a_run_of_this_one() {
+    let session = session_of_0_7_19("upgrade-audio");
+    assert_eq!(session.transcribe(), [BUDGET]);
+    assert!(session.audio_files().is_empty());
 }
 
 /// Review 2. The other speaker talks during the line that the second run
@@ -946,10 +1030,11 @@ fn review_4_a_line_with_a_broken_time_is_not_lost() {
     );
     session.transcribe_with(&[("FAKE_WHISPER_BAD_TIME", "Warehouse")]);
     assert!(
-        session.has_audio("mic-001.m4a") || session.still_has("Warehouse keys are with Dana"),
+        session.still_has("Warehouse keys are with Dana"),
         "{:?}",
         session.lines()
     );
+    assert!(session.has_audio("mic-001.m4a"));
 }
 
 /// Review 4. The cleanup takes a short answer for the speaker's echo.
@@ -1040,8 +1125,8 @@ fn review_8_a_damaged_lock_file_does_not_stop_recall() {
     assert_eq!(session.transcribe(), [BUDGET]);
 }
 
-/// Review 8. Two runs share a work folder. The second one replaces what the
-/// recognizer gave the first, which then deletes the audio.
+/// Review 8. A second run starts later and is done first. It misses a line that
+/// the first one heard, and the first one finds its audio as it left it.
 #[test]
 fn review_8_two_runs_at_once_do_not_share_their_work() {
     let session = Session::new("shared-work");
@@ -1065,32 +1150,23 @@ fn review_8_two_runs_at_once_do_not_share_their_work() {
     for word in std::iter::once(other.get_program()).chain(other.get_args()) {
         after.push_str(&format!(" '{}'", word.to_string_lossy()));
     }
-    session.transcribe_with(&[("AFTER_TRANSCRIPTION", &after)]);
-    assert!(
-        session.still_has("Warehouse keys are with Dana") || session.has_audio("mic-001.m4a"),
-        "{:?}",
-        session.lines()
-    );
+    let said = session.transcribe_with(&[("AFTER_TRANSCRIPTION", &after)]);
+    assert_eq!(session.lines(), [BUDGET]);
+    assert!(said.contains("finished first"), "{said}");
+    assert!(session.still_has("Warehouse keys are with Dana"));
+    assert!(session.has_audio("mic-001.m4a"));
+    session.assert_nothing_is_left_over();
 }
 
-/// Review 9. The folder cannot be opened, so Recall cannot make sure that the
-/// new transcript is on disk.
+/// Review 9. Recall cannot make sure that the new transcript is on disk.
 #[test]
 fn review_9_audio_stays_when_the_folder_cannot_be_synced() {
     let session = Session::new("no-folder-sync");
     take(&session, 1, &["Budget is the first topic today"], &[]);
-    let allow = |mode| {
-        fs::set_permissions(&session.path, fs::Permissions::from_mode(mode)).unwrap();
-    };
-    allow(0o300);
-    let can_open = fs::File::open(&session.path).is_ok();
-    let output = session.transcribe_command().output().unwrap();
-    allow(0o700);
-    if can_open {
-        eprintln!("skipped: this user can open every folder");
-        return;
-    }
-    assert!(session.has_audio("mic-001.m4a"), "{}", output_text(&output));
+    let said = session.transcribe_with(&[("RECALL_TEST_STEP", "fail swap")]);
+    assert_eq!(session.lines(), [BUDGET]);
+    assert!(session.has_audio("mic-001.m4a"), "{said}");
+    assert!(said.contains("No audio was deleted"), "{said}");
 }
 
 /// Not in the review. ffmpeg skips damaged audio, says so, and still reports
@@ -1101,6 +1177,7 @@ fn audio_that_is_decoded_with_errors_is_not_deleted() {
     take(&session, 1, &["Budget is the first topic today"], &[]);
     let said = session.transcribe_with(&[("FAKE_DECODE_ERROR", "1")]);
     assert!(session.has_audio("mic-001.m4a"), "{said}");
+    assert!(said.contains("could not read all of mic-001.m4a"), "{said}");
 }
 
 /// Review, medium. No words are lost, but nobody says that take 2 is missing.
@@ -1124,8 +1201,7 @@ fn review_medium_no_hidden_copy_of_deleted_audio_stays() {
     take(&session, 2, &["Warehouse keys are with Dana"], &[]);
     session.transcribe();
     assert!(session.audio_files().is_empty());
-    let work = session.path.join(".recall/work/transcription");
-    assert!(!work.join("mic-concat.m4a").exists());
+    session.assert_nothing_is_left_over();
 }
 
 /// Review, medium. The transcript stops naming the files with earlier text.
@@ -1231,4 +1307,107 @@ fn review_7_words_removed_by_hand_keep_their_audio() {
         "{}",
         output_text(&output)
     );
+}
+
+/// The limit of the promise. The recognizer skips a sentence and gives no sign,
+/// so no rule can see it. docs/TRANSCRIPTION.md says so.
+#[test]
+fn a_sentence_the_recognizer_skips_without_a_sign_goes_with_its_audio() {
+    let session = Session::new("known-limit");
+    take(
+        &session,
+        1,
+        &[
+            "Budget is the first topic today",
+            "~ Warehouse keys are with Dana",
+        ],
+        &[],
+    );
+    assert_eq!(session.transcribe(), [BUDGET]);
+    assert!(session.audio_files().is_empty());
+    assert!(!session.still_has("Warehouse keys"));
+}
+
+#[test]
+fn audio_with_no_sound_in_it_may_go_and_audio_with_sound_stays() {
+    let session = Session::new("zeros");
+    take(&session, 1, &["Budget is the first topic today"], &["="]);
+    assert_eq!(session.transcribe(), [BUDGET]);
+    assert!(session.audio_files().is_empty());
+}
+
+#[test]
+fn a_second_run_with_the_same_result_adds_nothing() {
+    let session = three_takes("same-again");
+    let before = session.snapshot();
+    assert_eq!(session.transcribe(), [BUDGET, WAREHOUSE, RENEWAL]);
+    let after = session.snapshot();
+    let names = |files: &[(PathBuf, Vec<u8>)]| -> Vec<PathBuf> {
+        files.iter().map(|(path, _)| path.clone()).collect()
+    };
+    assert_eq!(names(&before), names(&after));
+    assert!(before == after, "a file changed");
+}
+
+/// The saved words are gone and the audio is not. The same result is then not
+/// "nothing new".
+#[test]
+fn audio_goes_only_once_its_words_are_saved_again() {
+    let session = three_takes("no-saved-words");
+    fs::remove_dir_all(session.history().join("0001/heard")).unwrap();
+    session.keep_audio(false);
+    assert_eq!(session.transcribe(), [BUDGET, WAREHOUSE, RENEWAL]);
+    assert!(session.audio_files().is_empty());
+    let heard = session.history().join("0002/heard/mic/chunk-00000.txt");
+    assert!(fs::read_to_string(heard).unwrap().contains("Warehouse"));
+}
+
+/// Recall is stopped at each step, as by a power cut, and started twice.
+#[test]
+fn a_stop_at_any_step_loses_nothing() {
+    for step in ["heard", "record", "swap", "pointer", "hold"] {
+        let session = Session::new(&format!("stop-{step}"));
+        take(&session, 1, &["Budget is the first topic today"], &[]);
+        assert_eq!(session.transcribe(), [BUDGET], "{step}");
+        assert!(session.audio_files().is_empty());
+        take(
+            &session,
+            2,
+            &["Warehouse keys are with Dana"],
+            &["Shipping moves into March"],
+        );
+
+        let output = session
+            .transcribe_command()
+            .env("RECALL_TEST_STEP", format!("stop {step}"))
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{step}");
+        for words in ["Budget is", "Warehouse keys", "Shipping moves"] {
+            assert!(session.still_has(words), "{step}: {words}");
+        }
+        let held = fs::read_dir(session.path.join("audio")).unwrap().count();
+        assert!(held >= 2, "{step}: a stop must come before audio goes");
+
+        let expected = [
+            BUDGET,
+            "- [00:05.000 - 00:09.500] **call:** Shipping moves into March",
+            WAREHOUSE,
+        ];
+        for restart in 1..=2 {
+            let has_audio = !session.audio_files().is_empty();
+            let output = session.transcribe_command().output().unwrap();
+            let said = output_text(&output);
+            // Without audio there is nothing to do, and Recall says so.
+            assert_eq!(output.status.success(), has_audio, "{step}: {said}");
+            assert_eq!(session.lines(), expected, "{step}, restart {restart}");
+            if step == "swap" && restart == 1 {
+                assert!(said.contains("stopped"), "{said}");
+                assert!(session.has_audio("mic-002.m4a"), "{said}");
+            }
+            session.assert_nothing_is_left_over();
+        }
+        assert!(session.audio_files().is_empty(), "{step}");
+        assert!(!session.path.join("transcript-earlier-1.md").exists());
+    }
 }

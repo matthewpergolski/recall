@@ -33,9 +33,6 @@ const LOUD_OVER_QUIET: f32 = 2.0;
 const MIN_PART_MS_FOR_QUIET: u64 = 5_000;
 /// A call frame under this level is silence: about -60 dB of full scale.
 const CALL_SILENCE: f32 = 0.001;
-/// A room with nobody speaking has fewer loud frames than this. One word in
-/// five minutes has more.
-const ROOM_LOUD_SHARE: f32 = 0.001;
 /// How far ahead of the mic the call is fed to the cancelling filter.
 const CANCEL_HEAD_START_MS: i64 = 100;
 /// Cancelling must remove this much of a frame, 6 dB, to have explained it.
@@ -181,20 +178,6 @@ impl Loudness {
             loud_share: loud as f32 / span.len() as f32,
             over_quiet_db: 20.0 * (rms(span) / quiet).max(1e-6).log10(),
         })
-    }
-
-    /// True when a span has nothing in it but silence or the sound of the
-    /// room. False when that cannot be told.
-    pub fn never_stands_out(&self, start_ms: u64, end_ms: u64) -> bool {
-        let span = self.span(start_ms, end_ms);
-        if span.is_empty() {
-            return false;
-        }
-        span.iter().all(|frame| *frame <= CALL_SILENCE)
-            || self
-                .quiet_level(start_ms, end_ms)
-                .and_then(|quiet| self.rise(start_ms, end_ms, quiet))
-                .is_some_and(|rise| rise.loud_share < ROOM_LOUD_SHARE)
     }
 
     /// True when the track is silent for nearly all of a span.
@@ -546,18 +529,5 @@ mod tests {
         assert!(call.is_silent(0, 3_000));
         assert!(!call.is_silent(3_000, 6_000));
         assert!(call.is_silent(50_000, 51_000));
-    }
-
-    #[test]
-    fn a_room_never_stands_out_and_one_word_does() {
-        let mut room: Vec<f32> = (0..30_000).map(|i| 0.01 + 0.001 * (i % 7) as f32).collect();
-        assert!(Loudness::from_frames(room.clone()).never_stands_out(0, 300_000));
-        for frame in &mut room[9_000..9_050] {
-            *frame = 0.2;
-        }
-        assert!(!Loudness::from_frames(room).never_stands_out(0, 300_000));
-        assert!(Loudness::from_frames(vec![0.0; 1_000]).never_stands_out(0, 10_000));
-        // Not measured is not quiet.
-        assert!(!Loudness::from_frames(Vec::new()).never_stands_out(0, 10_000));
     }
 }

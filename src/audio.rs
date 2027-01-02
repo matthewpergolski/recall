@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -7,9 +7,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::audio_removal::{put_back_held_audio, remove_transcribed_audio, Removal};
+use crate::history::Transcript;
 use crate::replace_file::replace_file;
 use crate::session::state_dir;
-use crate::transcript_timeline::TranscriptTimeline;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AudioTrack {
@@ -282,7 +283,7 @@ pub fn write_capture_progress(
     session_path: &Path,
     progress: CaptureProgress,
 ) -> io::Result<CaptureProgress> {
-    let _lock = lock_session_publish(session_path)?;
+    let _lock = lock_session(session_path)?;
     write_capture_progress_unlocked(session_path, progress)
 }
 
@@ -311,55 +312,60 @@ fn write_capture_progress_unlocked(
     Ok(progress)
 }
 
-pub struct SessionPublishLock {
-    path: PathBuf,
+/// One Recall at a time changes the transcript, its history, or the audio. The
+/// system frees the lock when its holder ends, however it ends.
+pub struct SessionLock {
+    file: Option<fs::File>,
 }
 
-pub fn lock_session_publish(session_path: &Path) -> io::Result<SessionPublishLock> {
-    let path = state_dir(session_path).join("publish.lock");
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+impl SessionLock {
+    /// False on a disk that has no locks. No audio may go then.
+    pub fn is_held(&self) -> bool {
+        self.file.is_some()
     }
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-        {
-            Ok(mut file) => {
-                let _ = writeln!(file, "{}", std::process::id());
-                return Ok(SessionPublishLock { path });
-            }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                let holder = fs::read_to_string(&path).unwrap_or_default();
-                // The holder makes the file first and then writes its id.
-                let is_just_made = holder.is_empty()
-                    && fs::metadata(&path)
-                        .and_then(|file| file.modified())
-                        .is_ok_and(|made| {
-                            made.elapsed().is_ok_and(|age| age < Duration::from_secs(5))
-                        });
-                if !is_just_made && lock_contents_holder_is_dead(&holder) {
-                    remove_lock_if_identity_matches(&path, &holder);
-                }
-                if Instant::now() >= deadline {
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        format!("Timed out waiting for {}", path.display()),
-                    ));
-                }
-                thread::sleep(Duration::from_millis(20));
-            }
-            Err(error) => return Err(error),
+}
+
+pub fn lock_session(session_path: &Path) -> io::Result<SessionLock> {
+    lock_session_within(session_path, Duration::from_secs(10))
+}
+
+fn lock_session_within(session_path: &Path, patience: Duration) -> io::Result<SessionLock> {
+    let folder = state_dir(session_path);
+    fs::create_dir_all(&folder)?;
+    let path = folder.join("session.lock");
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&path)?;
+    let deadline = Instant::now() + patience;
+    let wait = |message: String| {
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, message));
         }
+        thread::sleep(Duration::from_millis(20));
+        Ok(())
+    };
+    let file = loop {
+        match file.try_lock() {
+            Ok(()) => break Some(file),
+            Err(fs::TryLockError::Error(_)) => break None,
+            Err(fs::TryLockError::WouldBlock) => wait(format!(
+                "Another Recall is busy with this session ({}). Try again when it is done",
+                path.display()
+            ))?,
+        }
+    };
+    // Version 0.7.19 and older do not know this lock. Theirs is a file with a
+    // process number.
+    let older = folder.join("publish.lock");
+    while older.exists() && !(lock_holder_is_dead(&older) && try_remove_stale_lock(&older)) {
+        wait(format!(
+            "An older version of Recall is busy with this session. Quit it and try again. If none is running, delete {}",
+            older.display()
+        ))?;
     }
-}
-
-impl Drop for SessionPublishLock {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-    }
+    Ok(SessionLock { file })
 }
 
 fn lock_holder_is_dead(path: &Path) -> bool {
@@ -418,10 +424,10 @@ pub fn next_take_index(session_path: &Path) -> u32 {
         .unwrap_or(0);
     let from_progress = read_capture_progress(session_path).take_count;
     // capture.json can be lost. The transcript still covers its takes.
-    let from_transcript = TranscriptTimeline::read(session_path)
+    let from_transcript = Transcript::read(session_path)
         .ok()
-        .flatten()
-        .map_or(0, |saved| saved.through_take)
+        .and_then(|transcript| transcript.record)
+        .map_or(0, |record| record.through_take)
         .max(u32::from(session_has_successful_transcript(session_path)));
     let max_numbered = max_numbered.max(from_progress).max(from_transcript);
     if max_numbered > 0 {
@@ -464,13 +470,10 @@ pub struct AudioRetention {
 
 pub fn session_has_successful_transcript(session_path: &Path) -> bool {
     let path = session_path.join("transcript.md");
-    fs::read_to_string(path).is_ok_and(|contents| transcript_is_successful(&contents))
-}
-
-/// False for the text a new session starts with.
-pub fn transcript_is_successful(contents: &str) -> bool {
-    !contents.trim().is_empty()
-        && !contents.contains("Transcript will appear here after audio capture")
+    fs::read_to_string(path).is_ok_and(|contents| {
+        !contents.trim().is_empty()
+            && !contents.contains("Transcript will appear here after audio capture")
+    })
 }
 
 /// `finished_take` is the last take that was finished when the transcription
@@ -502,55 +505,25 @@ fn transcript_covers_latest_take(session_path: &Path) -> bool {
     latest <= 1
 }
 
+/// Removes the audio of a session the user has left, if they do not want it.
 pub fn maybe_discard_session_audio(
     session_path: &Path,
     retention: AudioRetention,
-) -> io::Result<bool> {
+) -> io::Result<Removal> {
     if retention.keep_audio || retention.is_recording || retention.is_open_session {
-        return Ok(false);
+        return Ok(Removal::default());
     }
-    // A transcription that is about to write counts on the audio it found.
-    let _lock = lock_session_publish(session_path)?;
-    discard_transcribed_audio(session_path)
+    let lock = lock_session(session_path)?;
+    put_back_held_audio(session_path)?;
+    discard_transcribed_audio(session_path, &lock)
 }
 
-/// Deletes the audio files whose words are in the transcript, and no others.
-/// The caller holds the publish lock.
-pub fn discard_transcribed_audio(session_path: &Path) -> io::Result<bool> {
-    let dir = audio_dir(session_path);
-    if !dir.is_dir() || !transcript_covers_latest_take(session_path) {
-        return Ok(false);
+/// The same, for a caller that holds the lock.
+pub fn discard_transcribed_audio(session_path: &Path, lock: &SessionLock) -> io::Result<Removal> {
+    if !transcript_covers_latest_take(session_path) {
+        return Ok(Removal::default());
     }
-    let Some(saved) = TranscriptTimeline::read(session_path)? else {
-        return Ok(false);
-    };
-    let is_in_transcript = |path: &Path| {
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
-        fs::metadata(path).is_ok_and(|file| {
-            saved
-                .files
-                .iter()
-                .any(|record| record.in_transcript && record.is(&name, file.len()))
-        })
-    };
-    let mut aliases = Vec::new();
-    let mut files = Vec::new();
-    for track in [AudioTrack::Mic, AudioTrack::Call] {
-        let numbered = discover_numbered_segments(&dir, track, None);
-        let alias = dir.join(track.alias_name());
-        // Beside numbered files the alias is a copy of them.
-        if alias.is_file()
-            && (is_in_transcript(&alias) || numbered.iter().any(|path| is_in_transcript(path)))
-        {
-            aliases.push(alias);
-        }
-        files.extend(numbered.into_iter().filter(|path| is_in_transcript(path)));
-    }
-    // Copies first: one that is left alone would be taken for a new recording.
-    for path in aliases.iter().chain(&files) {
-        fs::remove_file(path)?;
-    }
-    Ok(!aliases.is_empty() || !files.is_empty())
+    remove_transcribed_audio(session_path, lock)
 }
 
 pub fn earlier_takes_are_transcript_only(session_path: &Path) -> bool {
@@ -586,15 +559,7 @@ fn take_has_audio(audio_dir: &Path, take: u32) -> bool {
         })
 }
 
-pub fn usable_audio_segments(ffmpeg: &Path, segments: &[PathBuf]) -> Vec<PathBuf> {
-    segments
-        .iter()
-        .filter(|path| audio_segment_is_readable(ffmpeg, path))
-        .cloned()
-        .collect()
-}
-
-fn audio_segment_is_readable(ffmpeg: &Path, path: &Path) -> bool {
+pub fn audio_segment_is_readable(ffmpeg: &Path, path: &Path) -> bool {
     let Ok(meta) = fs::metadata(path) else {
         return false;
     };
@@ -640,6 +605,111 @@ fn parse_ffmpeg_duration_ms(description: &str) -> Option<u64> {
     Some(hours * 3_600_000 + minutes * 60_000 + (seconds * 1000.0).round() as u64)
 }
 
+/// What a pass over every sample of a file found.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Decoded {
+    /// ffmpeg had nothing to complain about, and the sound is as long as the
+    /// file says. ffmpeg skips damaged sound and still reports success.
+    pub is_whole: bool,
+    /// Every sample of every channel is zero.
+    pub is_silent: bool,
+}
+
+/// The stated length of an AAC file counts up to four packets of 1024 samples
+/// that are not sound: the encoder's run-in and the rest of the last packet.
+const SAMPLES_WITHOUT_SOUND: u64 = 4 * 1024;
+
+/// Decodes a file to its end, each channel for itself.
+pub fn decode_to_the_end(
+    ffmpeg: &Path,
+    path: &Path,
+    stated_ms: Option<u64>,
+) -> io::Result<Decoded> {
+    let mut child = Command::new(ffmpeg)
+        .args(["-nostdin", "-v", "error", "-i"])
+        .arg(path)
+        .args(["-map", "0:a:0", "-c:a", "pcm_f32le", "-f", "wav", "-"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut complaints = child.stderr.take();
+    let complaints = thread::spawn(move || {
+        let mut text = Vec::new();
+        complaints
+            .as_mut()
+            .map_or(Ok(0), |stderr| stderr.read_to_end(&mut text))
+            .map(|_| text)
+    });
+    let measured = match child.stdout.take() {
+        Some(stdout) => measure_wav(io::BufReader::with_capacity(1 << 16, stdout)),
+        None => Ok(Measured::default()),
+    };
+    let has_ended_well = child.wait()?.success();
+    let is_quiet_about_it = matches!(complaints.join(), Ok(Ok(text)) if text.is_empty());
+    let sound = measured?;
+    let ms = |samples: u64| (samples * 1000).checked_div(sound.rate).unwrap_or(0);
+    let is_whole = has_ended_well
+        && is_quiet_about_it
+        && sound.samples > 0
+        && stated_ms.is_some_and(|stated| ms(sound.samples + SAMPLES_WITHOUT_SOUND) >= stated);
+    Ok(Decoded {
+        is_whole,
+        is_silent: is_whole && sound.is_silent,
+    })
+}
+
+#[derive(Default)]
+struct Measured {
+    /// Samples of each channel.
+    samples: u64,
+    rate: u64,
+    is_silent: bool,
+}
+
+/// Reads a stream of 32-bit float WAV to its end.
+fn measure_wav(mut wav: impl Read) -> io::Result<Measured> {
+    let mut header = [0; 12];
+    if wav.read_exact(&mut header).is_err() {
+        return Ok(Measured::default());
+    }
+    let (mut rate, mut bytes_per_sample) = (0, 0);
+    loop {
+        let mut chunk = [0; 8];
+        wav.read_exact(&mut chunk)?;
+        if chunk.starts_with(b"data") {
+            break;
+        }
+        let [.., a, b, c, d] = chunk;
+        let mut body = Vec::new();
+        let length = u64::from(u32::from_le_bytes([a, b, c, d]));
+        wav.by_ref().take(length).read_to_end(&mut body)?;
+        if let (true, [_, _, channels, _, a, b, c, d, ..]) = (chunk.starts_with(b"fmt "), &body[..])
+        {
+            rate = u64::from(u32::from_le_bytes([*a, *b, *c, *d]));
+            bytes_per_sample = u64::from(*channels) * 4;
+        }
+    }
+    let mut buffer = vec![0; 1 << 16];
+    let (mut bytes, mut is_silent) = (0u64, true);
+    loop {
+        match wav.read(&mut buffer)? {
+            0 => break,
+            read => {
+                // The last byte of a sample has its sign: minus zero is zero.
+                is_silent &= (bytes..)
+                    .zip(&buffer[..read])
+                    .all(|(at, byte)| *byte == 0 || (at % 4 == 3 && *byte == 0x80));
+                bytes += read as u64;
+            }
+        }
+    }
+    Ok(Measured {
+        samples: bytes.checked_div(bytes_per_sample).unwrap_or(0),
+        rate,
+        is_silent,
+    })
+}
+
 /// The longest silence written as one file. Longer gaps repeat this block.
 const SILENCE_BLOCK_MS: u64 = 60_000;
 
@@ -672,16 +742,15 @@ fn write_silence_wav(path: &Path, duration_ms: u64) -> io::Result<()> {
     file.flush()
 }
 
-/// Joins the readable parts in order. `gaps_ms[i]` is the silence that belongs
-/// before the readable part `i + 1`: time the recorder lost between two parts.
-/// Gaps that do not number one fewer than the readable parts are ignored.
+/// Joins the parts in order. `gaps_ms[i]` is the silence that belongs before
+/// part `i + 1`: time the recorder lost between two parts. Gaps that do not
+/// number one fewer than the parts are ignored. Fails when a part cannot be read.
 pub fn concat_audio_segments_with_gaps(
     ffmpeg: &Path,
     segments: &[PathBuf],
     gaps_ms: &[u64],
     output: &Path,
 ) -> io::Result<()> {
-    let segments = usable_audio_segments(ffmpeg, segments);
     let gaps_ms = if gaps_ms.len() + 1 == segments.len() {
         gaps_ms
     } else {
@@ -799,7 +868,10 @@ pub fn refresh_track_alias(
     if let Some(parent) = alias.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::copy(source, &alias)?;
+    // In one step, so a stop leaves no half copy.
+    let draft = alias.with_extension("copying");
+    fs::copy(source, &draft)?;
+    fs::rename(&draft, &alias)?;
     Ok(alias)
 }
 
@@ -933,14 +1005,14 @@ fn parse_fixed_digits(value: &str, width: usize) -> Option<u32> {
 mod tests {
     use super::{
         acquire_capture_lock, capture_lock_path, copy_take1_aliases, discover_track_segments,
-        ffmpeg_concat_list, helper_restart_allowed, lock_session_publish, mark_audio_transcribed,
+        ffmpeg_concat_list, helper_restart_allowed, lock_session, mark_audio_transcribed,
         maybe_discard_session_audio, next_helper_part_name, next_take_index, parse_segment_name,
         prepare_continued_take, promote_legacy_aliases_to_take1, read_capture_progress,
         refresh_track_alias, remove_lock_if_identity_matches, resume_block_reason,
-        session_folder_is_sticky, usable_audio_segments, write_capture_progress, AudioRetention,
-        AudioTrack, CaptureProgress, MAX_HELPER_RESTARTS,
+        session_folder_is_sticky, write_capture_progress, AudioRetention, AudioTrack,
+        CaptureProgress, MAX_HELPER_RESTARTS,
     };
-    use crate::transcript_timeline::record_as_transcribed;
+    use crate::history::record_as_transcribed;
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -1088,16 +1160,15 @@ mod tests {
     }
 
     #[test]
-    fn usable_audio_segments_skips_tiny_crash_files() {
+    fn a_tiny_crash_file_is_not_readable() {
         let session = unique_session_dir("unreadable-part");
-        let audio = session.join("audio");
-        fs::create_dir_all(&audio).unwrap();
-        let truncated = audio.join("mic-001.m4a");
-        let part = audio.join("mic-001-part-02.m4a");
+        fs::create_dir_all(&session).unwrap();
+        let truncated = session.join("mic-001.m4a");
         fs::write(&truncated, b"nope").unwrap();
-        fs::write(&part, vec![0u8; 128]).unwrap();
-        let usable = usable_audio_segments(Path::new("/usr/bin/false"), &[truncated, part.clone()]);
-        assert!(usable.is_empty() || usable == vec![part]);
+        assert!(!super::audio_segment_is_readable(
+            Path::new("/usr/bin/true"),
+            &truncated
+        ));
         let _ = fs::remove_dir_all(session);
     }
 
@@ -1176,15 +1247,7 @@ mod tests {
             },
         )
         .unwrap();
-        let discarded = maybe_discard_session_audio(
-            &session,
-            AudioRetention {
-                keep_audio: false,
-                is_recording: false,
-                is_open_session: false,
-            },
-        )
-        .unwrap();
+        let discarded = discards(&session, false, false);
         assert!(!discarded);
         assert!(audio.join("mic-002.m4a").exists());
         let _ = fs::remove_dir_all(session);
@@ -1406,15 +1469,15 @@ mod tests {
         let long_ms = super::audio_duration_ms(&ffmpeg, &long).unwrap();
         assert!(long_ms.abs_diff(back_to_back + 125_000) < 100, "{long_ms}");
 
-        // A part that cannot be read drops out; the gap between the two that
-        // remain is still kept.
+        // A part that cannot be read must not drop out unseen.
         let broken = audio.join("mic-001-part-03.m4a");
         fs::write(&broken, vec![0u8; 256]).unwrap();
         let with_broken = [parts[0].clone(), broken, parts[1].clone()];
         let output = session.join("joined-broken.m4a");
-        super::concat_audio_segments_with_gaps(&ffmpeg, &with_broken, &[1_500], &output).unwrap();
-        let recovered = super::audio_duration_ms(&ffmpeg, &output).unwrap();
-        assert!(recovered.abs_diff(with_gap) < 50, "{recovered}");
+        assert!(
+            super::concat_audio_segments_with_gaps(&ffmpeg, &with_broken, &[1, 1], &output)
+                .is_err()
+        );
         let _ = fs::remove_dir_all(session);
     }
 
@@ -1709,6 +1772,16 @@ mod tests {
         let _ = fs::remove_dir_all(session);
     }
 
+    fn discards(session: &Path, keep_audio: bool, is_open_session: bool) -> bool {
+        let retention = AudioRetention {
+            keep_audio,
+            is_recording: false,
+            is_open_session,
+        };
+        let removal = maybe_discard_session_audio(session, retention).unwrap();
+        !removal.removed.is_empty()
+    }
+
     fn session_with_audio_and_transcript(label: &str, successful: bool) -> PathBuf {
         let session = unique_session_dir(label);
         let audio = session.join("audio");
@@ -1746,15 +1819,7 @@ mod tests {
     #[test]
     fn keep_audio_false_discards_m4as_after_leaving_session() {
         let session = session_with_audio_and_transcript("discard-leave", true);
-        let discarded = maybe_discard_session_audio(
-            &session,
-            AudioRetention {
-                keep_audio: false,
-                is_recording: false,
-                is_open_session: false,
-            },
-        )
-        .unwrap();
+        let discarded = discards(&session, false, false);
         assert!(discarded);
         assert!(!session.join("audio/mic-001.m4a").exists());
         assert!(!session.join("audio/call-001.m4a").exists());
@@ -1767,15 +1832,7 @@ mod tests {
     #[test]
     fn keep_audio_false_keeps_audio_while_session_is_still_open() {
         let session = session_with_audio_and_transcript("discard-open", true);
-        let discarded = maybe_discard_session_audio(
-            &session,
-            AudioRetention {
-                keep_audio: false,
-                is_recording: false,
-                is_open_session: true,
-            },
-        )
-        .unwrap();
+        let discarded = discards(&session, false, true);
         assert!(!discarded);
         assert!(session.join("audio/mic-001.m4a").exists());
         let _ = fs::remove_dir_all(session);
@@ -1784,15 +1841,7 @@ mod tests {
     #[test]
     fn keep_audio_true_never_discards() {
         let session = session_with_audio_and_transcript("keep-true", true);
-        let discarded = maybe_discard_session_audio(
-            &session,
-            AudioRetention {
-                keep_audio: true,
-                is_recording: false,
-                is_open_session: false,
-            },
-        )
-        .unwrap();
+        let discarded = discards(&session, true, false);
         assert!(!discarded);
         assert!(session.join("audio/mic-001.m4a").exists());
         let _ = fs::remove_dir_all(session);
@@ -1804,27 +1853,11 @@ mod tests {
         let audio = missing.join("audio");
         fs::create_dir_all(&audio).unwrap();
         fs::write(audio.join("mic-001.m4a"), b"mic").unwrap();
-        assert!(!maybe_discard_session_audio(
-            &missing,
-            AudioRetention {
-                keep_audio: false,
-                is_recording: false,
-                is_open_session: false,
-            },
-        )
-        .unwrap());
+        assert!(!discards(&missing, false, false));
         assert!(audio.join("mic-001.m4a").exists());
 
         let placeholder = session_with_audio_and_transcript("discard-placeholder", false);
-        assert!(!maybe_discard_session_audio(
-            &placeholder,
-            AudioRetention {
-                keep_audio: false,
-                is_recording: false,
-                is_open_session: false,
-            },
-        )
-        .unwrap());
+        assert!(!discards(&placeholder, false, false));
         assert!(placeholder.join("audio/mic-001.m4a").exists());
 
         let _ = fs::remove_dir_all(missing);
@@ -1847,15 +1880,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(!maybe_discard_session_audio(
-            &session,
-            AudioRetention {
-                keep_audio: false,
-                is_recording: false,
-                is_open_session: false,
-            },
-        )
-        .unwrap());
+        assert!(!discards(&session, false, false));
         assert!(audio.join("mic-002.m4a").exists());
 
         write_capture_progress(
@@ -1869,25 +1894,12 @@ mod tests {
         )
         .unwrap();
         // The count alone does not say that the new files were read.
-        let leave = AudioRetention {
-            keep_audio: false,
-            is_recording: false,
-            is_open_session: false,
-        };
-        assert!(maybe_discard_session_audio(&session, leave).unwrap());
+        assert!(discards(&session, false, false));
         assert!(audio.join("mic-002.m4a").exists());
         assert!(!audio.join("mic-001.m4a").exists());
 
         record_as_transcribed(&session, 2);
-        assert!(maybe_discard_session_audio(
-            &session,
-            AudioRetention {
-                keep_audio: false,
-                is_recording: false,
-                is_open_session: false,
-            },
-        )
-        .unwrap());
+        assert!(discards(&session, false, false));
         assert!(!audio.join("mic-002.m4a").exists());
 
         let _ = fs::remove_dir_all(session);
@@ -1907,7 +1919,7 @@ mod tests {
             },
         )
         .unwrap();
-        let _lock = lock_session_publish(&session).unwrap();
+        let _lock = lock_session(&session).unwrap();
         let started = Instant::now();
         let progress = mark_audio_transcribed(&session, 1).unwrap();
         assert!(started.elapsed() < Duration::from_secs(1));
@@ -1921,15 +1933,7 @@ mod tests {
         let session = session_with_audio_and_transcript("discard-m4a-only", true);
         let audio = session.join("audio");
         fs::write(audio.join("sidecar.txt"), b"keep").unwrap();
-        assert!(maybe_discard_session_audio(
-            &session,
-            AudioRetention {
-                keep_audio: false,
-                is_recording: false,
-                is_open_session: false,
-            },
-        )
-        .unwrap());
+        assert!(discards(&session, false, false));
         assert!(!audio.join("mic-001.m4a").exists());
         assert!(audio.join("sidecar.txt").exists());
         let _ = fs::remove_dir_all(session);
@@ -1963,44 +1967,88 @@ mod tests {
         }
         record_as_transcribed(&session, 4);
         assert_eq!(next_take_index(&session), 5);
-        // A session from before the timeline: its transcript has one take.
-        fs::remove_dir_all(session.join(".recall/timeline")).unwrap();
+        // A session from before there were records: its transcript has one take.
+        fs::remove_dir_all(session.join(".recall/history")).unwrap();
         assert_eq!(next_take_index(&session), 2);
         let _ = fs::remove_dir_all(session);
     }
 
-    /// Review 8 of pull request 30. The holder could not write its id, or it
-    /// was stopped for five seconds before it did.
+    /// Review 8 of pull request 30. The lock file of an older version without
+    /// an id in it, next to a lock that is held.
     #[test]
     fn review_8_a_held_publish_lock_without_an_id_is_not_taken_over() {
         let session = unique_session_dir("lock-no-id");
-        let held = lock_session_publish(&session).unwrap();
-        let path = crate::session::state_dir(&session).join("publish.lock");
-        let file = fs::File::create(&path).unwrap();
-        file.set_modified(SystemTime::now() - Duration::from_secs(6))
-            .unwrap();
-        let waiting = session.clone();
-        let waiter = std::thread::spawn(move || drop(lock_session_publish(&waiting)));
-        std::thread::sleep(Duration::from_millis(500));
-        let has_two_holders = waiter.is_finished();
-        drop(held);
-        waiter.join().unwrap();
-        let _ = fs::remove_dir_all(session);
-        assert!(!has_two_holders);
-    }
-
-    #[test]
-    fn a_publish_lock_without_its_id_yet_is_not_taken_over() {
-        let session = unique_session_dir("young-lock");
-        drop(lock_session_publish(&session).unwrap());
+        let held = lock_session(&session).unwrap();
         let path = crate::session::state_dir(&session).join("publish.lock");
         fs::write(&path, "").unwrap();
         let waiting = session.clone();
-        let waiter = std::thread::spawn(move || drop(lock_session_publish(&waiting).unwrap()));
-        std::thread::sleep(Duration::from_millis(300));
-        assert!(path.exists() && !waiter.is_finished());
-        fs::remove_file(&path).unwrap();
-        waiter.join().unwrap();
+        let waiter = std::thread::spawn(move || lock_session(&waiting).map(|lock| lock.is_held()));
+        std::thread::sleep(Duration::from_millis(500));
+        let has_two_holders = waiter.is_finished();
+        drop(held);
+        assert!(waiter.join().unwrap().unwrap());
+        assert!(!has_two_holders);
         let _ = fs::remove_dir_all(session);
+    }
+
+    #[test]
+    fn a_running_older_version_stops_this_one_with_a_message() {
+        let session = unique_session_dir("older-lock");
+        drop(lock_session(&session).unwrap());
+        let path = crate::session::state_dir(&session).join("publish.lock");
+        // The older version is this test: a process that is running.
+        fs::write(&path, super::new_capture_lock_contents()).unwrap();
+        let patience = Duration::from_millis(50);
+        let error = super::lock_session_within(&session, patience)
+            .err()
+            .expect("the older version has the session");
+        assert!(error.to_string().contains("older version"), "{error}");
+        assert!(path.exists());
+        fs::remove_file(&path).unwrap();
+        drop(super::lock_session_within(&session, patience).unwrap());
+        let _ = fs::remove_dir_all(session);
+    }
+
+    /// ffmpeg skips damaged sound and reports success, and a mix of both
+    /// channels can be silent when neither is.
+    #[test]
+    fn a_decode_tells_silence_from_sound_and_whole_from_damaged() {
+        let Some(ffmpeg) = find_ffmpeg() else { return };
+        let folder = unique_session_dir("decode");
+        fs::create_dir_all(&folder).unwrap();
+        let decode = |path: &Path| {
+            let stated_ms = super::audio_duration_ms(&ffmpeg, path);
+            super::decode_to_the_end(&ffmpeg, path, stated_ms).unwrap()
+        };
+        let silent = folder.join("silent.m4a");
+        write_silent_m4a(&ffmpeg, &silent, 2);
+        let found = decode(&silent);
+        assert!(found.is_whole && found.is_silent, "{found:?}");
+
+        let opposite = folder.join("opposite.m4a");
+        for codec in ["alac", "aac"] {
+            let written = std::process::Command::new(&ffmpeg)
+                .args(["-y", "-v", "error", "-f", "lavfi", "-i"])
+                .arg("aevalsrc=0.3*sin(880*t)|-0.3*sin(880*t):s=48000:d=5:c=stereo")
+                .args(["-c:a", codec])
+                .arg(&opposite)
+                .status()
+                .unwrap();
+            assert!(written.success());
+            let found = decode(&opposite);
+            assert!(found.is_whole && !found.is_silent, "{codec} {found:?}");
+        }
+
+        let mut bytes = fs::read(&opposite).unwrap();
+        let middle = bytes.len() / 2;
+        bytes[middle..middle + 4_000].fill(0xff);
+        let damaged = folder.join("damaged.m4a");
+        fs::write(&damaged, &bytes).unwrap();
+        assert!(!decode(&damaged).is_whole);
+
+        // A file that says it is longer than the sound in it.
+        let longer = super::decode_to_the_end(&ffmpeg, &silent, Some(2_500)).unwrap();
+        assert!(!longer.is_whole && !longer.is_silent, "{longer:?}");
+        let _ = fs::remove_dir_all(folder);
     }
 }

@@ -447,7 +447,7 @@ fn write_session_files(session: &Session) -> io::Result<()> {
     fs::write(notes_path(&session.path), notes_markdown(session))?;
     fs::write(
         session.path.join("transcript.md"),
-        transcript_markdown(session),
+        starting_transcript(&session.title),
     )?;
     Ok(())
 }
@@ -527,10 +527,10 @@ fn notes_markdown(session: &Session) -> String {
     )
 }
 
-fn transcript_markdown(session: &Session) -> String {
+/// What `transcript.md` says until the first transcription.
+pub fn starting_transcript(title: &str) -> String {
     format!(
-        "# Transcript: {}\n\nTranscript will appear here after audio capture and transcription are wired in.\n",
-        session.title
+        "# Transcript: {title}\n\nTranscript will appear here after audio capture and transcription are wired in.\n"
     )
 }
 
@@ -569,6 +569,11 @@ pub fn transcription_dir(session_path: &Path) -> PathBuf {
 
 pub fn transcription_work_dir(session_path: &Path) -> PathBuf {
     internal_dir(session_path).join("work/transcription")
+}
+
+/// What each transcription heard and replaced. Nothing in it is cleared.
+pub fn history_dir(session_path: &Path) -> PathBuf {
+    internal_dir(session_path).join("history")
 }
 
 pub fn state_dir(session_path: &Path) -> PathBuf {

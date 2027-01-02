@@ -1,7 +1,5 @@
 //! Reads the lines back out of a `transcript.md` that Recall wrote.
 
-use std::collections::HashSet;
-
 use crate::citations::parse_time;
 use crate::transcription::LEFT_OUT_NOTE_START;
 
@@ -53,29 +51,6 @@ impl OldTranscript {
         }
         parsed
     }
-
-    pub fn last_line_end(&self) -> Option<u64> {
-        self.conversation
-            .iter()
-            .chain(&self.left_out)
-            .filter_map(|line| line.span_ms)
-            .map(|(_, end)| end)
-            .max()
-    }
-}
-
-/// True when `new` lacks a line of `old` that Recall did not write around the
-/// conversation.
-pub fn leaves_text_out(old: &str, new: &str) -> bool {
-    let new: HashSet<&str> = new.lines().map(str::trim).collect();
-    let (before, after) = split_at_heading(old);
-    before
-        .into_iter()
-        .filter(|line| !is_header(line))
-        .chain(after)
-        .filter(|line| !is_note(line) && !line.starts_with(LEFT_OUT_NOTE_START))
-        .map(str::trim)
-        .any(|line| !line.is_empty() && !new.contains(line))
 }
 
 /// The lines under `## Clean Conversation`, or all but the header in a

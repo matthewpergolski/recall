@@ -11,12 +11,13 @@ use crate::agent_launch::{
     program_is_available, AgentLaunchConfig, EnvFault, PreparedCommand, BUILTIN_AGENTS,
 };
 use crate::audio::{
-    generation_is_current, lock_session_publish, read_capture_progress, session_folder_is_sticky,
+    generation_is_current, lock_session, read_capture_progress, session_folder_is_sticky,
 };
 use crate::citations::{
     format_time, note_lines, parse_time, timed_lines, trace, trace_note, NoteLine, Quote, Source,
     TranscriptLine,
 };
+use crate::history::change_title;
 use crate::session::{
     analysis_dir, markers_path, metadata_path, notes_path, read_session_title,
     resolve_named_or_latest, session_entries, unique_session_path,
@@ -360,7 +361,7 @@ pub fn analyze(options: &AnalyzeOptions) -> io::Result<AnalyzeResult> {
         }
     }
 
-    let _lock = lock_session_publish(&session_path)?;
+    let _lock = lock_session(&session_path)?;
     if analysis_generation_is_stale(&session_path, options.generation) {
         return Ok(stale_analyze_result(&session_path));
     }
@@ -1077,6 +1078,7 @@ fn write_analysis_markdown(
 fn update_session_title_files(session_path: &Path, title: &str) -> io::Result<Vec<PathBuf>> {
     let mut written = Vec::new();
 
+    let old_title = read_session_title(session_path).unwrap_or_default();
     let metadata_path = metadata_path(session_path);
     if metadata_path.exists() {
         let metadata = fs::read_to_string(&metadata_path)?;
@@ -1092,14 +1094,8 @@ fn update_session_title_files(session_path: &Path, title: &str) -> io::Result<Ve
         }
     }
 
-    let transcript_path = session_path.join("transcript.md");
-    if transcript_path.exists() {
-        let transcript = fs::read_to_string(&transcript_path)?;
-        if transcript.starts_with("# Transcript: ") {
-            let updated = replace_first_line(&transcript, &format!("# Transcript: {title}"));
-            fs::write(&transcript_path, updated)?;
-            written.push(transcript_path);
-        }
+    if change_title(session_path, &old_title, title)? {
+        written.push(session_path.join("transcript.md"));
     }
 
     for (path, prefix) in [
