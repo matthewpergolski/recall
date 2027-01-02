@@ -17,6 +17,7 @@ GIT_SUITES = (
     "tests.test_check_identity",
     "tests.test_check_sh_gates",
     "tests.test_check_version_bump",
+    "tests.test_check_versions",
     "tests.test_check_workflow",
 )
 

@@ -50,14 +50,21 @@ def version_at(root: Path, commit: str) -> str | None:
 
 
 def released_versions(root: Path, branch: str) -> list[dict[str, str]]:
-    """One entry for each commit that changed the crate version, newest first."""
-    log = git(root, "log", "--first-parent", "--format=%H%x09%cs%x09%s", branch, "--", "Cargo.toml")
+    """One entry for each crate version, newest first, at its last commit.
+
+    A release can bring several commits with one version. The last of them is
+    the one just before the next version, or the tip of the branch.
+    """
+    log = git(root, "log", "--first-parent", "--format=%H", branch, "--", "Cargo.toml")
     versions: list[dict[str, str]] = []
-    for line in (log or "").splitlines():
-        commit, date, subject = line.split("\t", 2)
-        version = version_at(root, commit)
-        if not version or version == version_at(root, f"{commit}~1"):
+    last = branch
+    for first in (log or "").splitlines():
+        version = version_at(root, first)
+        if not version or version == version_at(root, f"{first}~1"):
             continue  # this commit changed Cargo.toml but not the version
+        shown = git(root, "log", "-1", "--format=%H%x09%cs%x09%s", last) or ""
+        commit, date, subject = shown.split("\t", 2)
+        last = f"{first}~1"
         versions.append({"version": version, "commit": commit, "date": date, "subject": subject})
     return versions
 
