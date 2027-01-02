@@ -1585,6 +1585,11 @@ fn an_old_joined_copy_stays_when_the_new_one_is_not_whole() {
     );
     session.transcribe();
     take(&session, 2, &["Warehouse keys are with Dana"], &[]);
+    let old = fs::read(session.path.join("audio/mic.m4a")).unwrap();
+    let said = session.transcribe_with(&[("FAKE_JOIN_DROPS", "1")]);
+    assert!(said.contains("audio/mic.m4a was not brought up"), "{said}");
+    assert_eq!(fs::read(session.path.join("audio/mic.m4a")).unwrap(), old);
+
     let first = session.path.join("audio/mic-001.m4a");
     let other = session.root.join("other.m4a");
     fs::write(&other, format!("say Something else\n{}\n", "-".repeat(64))).unwrap();

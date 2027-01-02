@@ -731,6 +731,29 @@ mod tests {
         fs::remove_dir_all(session).unwrap();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_run_folder_that_cannot_be_read_stays() {
+        use std::os::unix::fs::PermissionsExt;
+        let session = session("unreadable-run");
+        let run = Run::start(&session).unwrap();
+        let heard = run.heard.clone();
+        // One of these cannot be looked into. The others have no words.
+        let folders: Vec<PathBuf> = (0..9).map(|name| heard.join(name.to_string())).collect();
+        for folder in &folders {
+            fs::create_dir(folder).unwrap();
+            fs::write(folder.join("chunk-00000.txt"), "").unwrap();
+        }
+        fs::write(folders[4].join("chunk-00000.txt"), "words").unwrap();
+        fs::set_permissions(&folders[4], fs::Permissions::from_mode(0o300)).unwrap();
+        drop(run);
+        fs::set_permissions(&folders[4], fs::Permissions::from_mode(0o700)).unwrap();
+        for folder in &folders {
+            assert!(folder.join("chunk-00000.txt").exists());
+        }
+        fs::remove_dir_all(session).unwrap();
+    }
+
     #[test]
     fn a_new_title_keeps_the_record_and_the_text_before() {
         let session = session("title");
