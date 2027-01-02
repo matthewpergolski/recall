@@ -3,6 +3,17 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[path = "cli_smoke/search.rs"]
+mod search;
+#[path = "cli_smoke/search_folders.rs"]
+mod search_folders;
+#[path = "cli_smoke/search_paths.rs"]
+mod search_paths;
+#[path = "cli_smoke/search_support.rs"]
+mod search_support;
+#[path = "cli_smoke/search_unhappy.rs"]
+mod search_unhappy;
+
 /// Recall with its list of session places pointed at a file that is never
 /// made, so a test neither reads nor writes the user's real list.
 fn recall() -> Command {
