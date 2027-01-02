@@ -1167,6 +1167,11 @@ fn review_9_audio_stays_when_the_folder_cannot_be_synced() {
     assert_eq!(session.lines(), [BUDGET]);
     assert!(session.has_audio("mic-001.m4a"), "{said}");
     assert!(said.contains("No audio was deleted"), "{said}");
+    // The next run makes sure first, and the one after that may delete.
+    session.transcribe();
+    assert!(session.has_audio("mic-001.m4a"));
+    session.transcribe();
+    assert!(session.audio_files().is_empty());
 }
 
 /// Not in the review. ffmpeg skips damaged audio, says so, and still reports

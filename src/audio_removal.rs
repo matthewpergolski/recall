@@ -98,7 +98,7 @@ pub fn remove_transcribed_audio(session: &Path, lock: &SessionLock) -> io::Resul
     } else if transcript.old_text().is_none() {
         Some("there is no transcript")
     } else if transcript.was_stopped {
-        Some("the last transcription was stopped before it was done")
+        Some("the last transcription was not finished")
     } else if transcript.record.is_none() {
         Some("an older version of Recall transcribed it, so transcribe it again first")
     } else {

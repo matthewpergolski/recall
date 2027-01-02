@@ -1929,6 +1929,21 @@ mod tests {
     }
 
     #[test]
+    fn audio_stays_when_its_words_or_the_last_step_are_missing() {
+        let session = session_with_audio_and_transcript("discard-doubt", true);
+        let history = session.join(".recall/history");
+        let heard = history.join("0001/heard/chunk.txt");
+        fs::write(&heard, "other").unwrap();
+        assert!(!discards(&session, false, false));
+        fs::write(&heard, "words").unwrap();
+        fs::remove_file(history.join("current")).unwrap();
+        assert!(!discards(&session, false, false));
+        fs::write(history.join("current"), "0001").unwrap();
+        assert!(discards(&session, false, false));
+        let _ = fs::remove_dir_all(session);
+    }
+
+    #[test]
     fn discard_audio_only_removes_m4a_files() {
         let session = session_with_audio_and_transcript("discard-m4a-only", true);
         let audio = session.join("audio");

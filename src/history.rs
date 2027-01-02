@@ -427,25 +427,24 @@ pub fn publish(
     } else if old.is_start {
         fs::remove_file(&replaced)?;
     }
-    let confirm = || -> io::Result<()> {
-        step("swap")?;
-        sync_folder(session)?;
-        sync_folder(&run.folder)?;
-        if record.is_some() {
-            point_to(session, run.number)?;
-        }
-        step("pointer")
+    let confirmed = match record {
+        Some(_) => step("swap").and_then(|()| confirm(session, run.number)),
+        None => sync_folder(session),
     };
-    if let Err(error) = confirm() {
+    if let Err(error) = confirmed {
         published.unconfirmed = Some(error.to_string());
     }
     Ok(published)
 }
 
-/// The last step of a run: its record is the one that counts.
-pub fn point_to(session: &Path, run: u32) -> io::Result<()> {
+/// The last steps of a run: make sure that its transcript is on disk, and then
+/// note that its record is the one that counts.
+pub fn confirm(session: &Path, run: u32) -> io::Result<()> {
+    sync_folder(session)?;
+    sync_folder(&run_folder(session, run))?;
     let history = history_dir(session);
     replace_file(&history.join("current"), &format!("{run:04}\n"))?;
+    step("pointer")?;
     sync_folder(&history)
 }
 
@@ -596,7 +595,7 @@ pub fn record_as_transcribed(session: &Path, through_take: u32) {
     };
     let text = serde_json::to_vec(&record).unwrap();
     write_new(&run.folder.join("record.json"), &text).unwrap();
-    point_to(session, run.number).unwrap();
+    confirm(session, run.number).unwrap();
 }
 
 #[cfg(test)]

@@ -19,7 +19,7 @@ use crate::audio::{
 use crate::audio_removal::put_back_held_audio;
 use crate::capture_sources::helper_binary;
 use crate::history::{
-    check_value, file_check, point_to, publish, save_visible_copy, visible_copies, FileRecord,
+    check_value, confirm, file_check, publish, save_visible_copy, visible_copies, FileRecord,
     Heard, JoinedCopy, Record, Run, Transcript,
 };
 use crate::kept_transcript::{merge, AudioFile, KeptTranscript, NewLine};
@@ -506,7 +506,15 @@ where
     let (old, run) = {
         let _lock = lock_session(&session_path)?;
         put_back_held_audio(&session_path)?;
-        (Transcript::read(&session_path)?, Run::start(&session_path)?)
+        let old = Transcript::read(&session_path)?;
+        if old.was_stopped {
+            confirm(&session_path, old.run)?;
+        }
+        (old, Run::start(&session_path)?)
+    };
+    let options = &TranscribeOptions {
+        keep_audio: options.keep_audio || old.was_stopped,
+        ..options.clone()
     };
     mark_stage("setup", &mut stages, &mut stage_started);
 
@@ -537,6 +545,12 @@ where
     let mut track_results = Vec::new();
     let mut joined = Vec::new();
     let mut notes = Vec::new();
+    if old.was_stopped {
+        notes.push(
+            "The last transcription was stopped before it was done. Its transcript is in place, and this time no audio is deleted."
+                .to_string(),
+        );
+    }
 
     // From here on Recall works on copies, so nothing that happens to the
     // files meanwhile can change what is read.
@@ -929,7 +943,6 @@ where
         },
         &sections,
     )?;
-    let mut is_confirmed = true;
     if is_same {
         if let Some(old) = &now.record {
             record = old.clone();
@@ -943,7 +956,6 @@ where
             ));
         }
         if let Some(reason) = published.unconfirmed {
-            is_confirmed = false;
             notes.push(format!(
                 "Recall could not make sure that the transcript is on disk ({reason}). No audio was deleted."
             ));
@@ -974,10 +986,6 @@ where
         transcript_path: session_path.join("transcript.md"),
         elapsed_secs: elapsed_secs(),
     });
-    let options = &TranscribeOptions {
-        keep_audio: options.keep_audio || !is_confirmed,
-        ..options.clone()
-    };
     finish(
         &session_path,
         options,
@@ -1001,15 +1009,6 @@ fn finish(
     mark_audio_transcribed(session_path, finished_take)?;
     if !options.keep_audio && !options.session_is_open {
         notes.extend(discard_transcribed_audio(session_path, lock)?.notes(session_path));
-    }
-    // A run that was stopped halfway counts from now on. Its audio stays this
-    // time, and can go the next.
-    let transcript = Transcript::read(session_path)?;
-    if transcript.was_stopped && point_to(session_path, transcript.run).is_ok() {
-        notes.push(
-            "The transcription before this one was stopped halfway. Its transcript is in place."
-                .to_string(),
-        );
     }
     Ok(TranscribeResult {
         session_path: session_path.to_path_buf(),
