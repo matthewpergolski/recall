@@ -907,12 +907,16 @@ fn has_pair(args: &[String], flag: &str, value: &str) -> bool {
 fn analyze_tools_off_grok() {
     let run = analyze_with_stand_in("grok", "").unwrap();
     assert!(has_pair(&run.args, "--deny", "*"));
+    // Without it Grok cuts the middle out of a long meeting.
+    assert!(run.args.iter().any(|arg| arg == "--verbatim"));
 }
 
 #[cfg(unix)]
 #[test]
 fn analyze_tools_off_claude() {
     let run = analyze_with_stand_in("claude", "").unwrap();
+    // Without it Claude adds each file that the meeting names after an `@`.
+    assert!(run.args.iter().any(|arg| arg == "--bare"));
     assert!(has_pair(&run.args, "--tools", ""));
     assert!(has_pair(&run.args, "--disallowedTools", "*"));
     assert!(run.args.iter().any(|arg| arg == "--strict-mcp-config"));
@@ -1053,23 +1057,46 @@ fn analyze_tools_off_codex_asks_in_the_folder_it_will_use() {
 /// Returns the notes after it, and whether the command succeeded.
 #[cfg(unix)]
 fn notes_after(agent: &str, output: &str) -> (String, bool) {
+    let transcript = "# T\n\n- [00:01.000 - 00:03.000] **mic:** Hello.\n";
+    let run = analyze_over_good_notes(agent, transcript, output);
+    if !run.ok {
+        let (_, raw) = run
+            .said
+            .split_once("What the agent printed is in ")
+            .unwrap();
+        assert!(raw.contains(".recall"), "{raw}");
+        assert_eq!(run.raw_output.as_deref(), Some(output));
+    }
+    (run.notes, run.ok)
+}
+
+#[cfg(unix)]
+struct OverGoodNotes {
+    notes: String,
+    ok: bool,
+    said: String,
+    /// What the agent was started with, one argument after the other. `None`
+    /// when it was never started.
+    given: Option<String>,
+    raw_output: Option<String>,
+}
+
+#[cfg(unix)]
+fn analyze_over_good_notes(agent: &str, transcript: &str, output: &str) -> OverGoodNotes {
     use std::os::unix::fs::PermissionsExt;
 
     let root = unique_storage(&format!("notes-after-{agent}"));
     make_session(&root, "session", 300);
     let session = root.join("session");
-    fs::write(
-        session.join("transcript.md"),
-        "# T\n\n- [00:01.000 - 00:03.000] **mic:** Hello.\n",
-    )
-    .unwrap();
+    fs::write(session.join("transcript.md"), transcript).unwrap();
     fs::write(session.join("meeting.md"), "good notes").unwrap();
     fs::write(root.join("output"), output).unwrap();
     let stand_in = root.join("stand-in-agent");
     fs::write(
         &stand_in,
         format!(
-            "#!/bin/sh\ncase \"$*\" in --version) echo 0.68.0;; debug*) echo '{{}}';; *'mcp list --json') echo '[]';; *) cat '{}';; esac\n",
+            "#!/bin/sh\ncase \"$*\" in --version) echo 0.68.0;; debug*) echo '{{}}';; *'mcp list --json') echo '[]';; *) printf '%s\\n' \"$@\" >'{}'; cat '{}';; esac\n",
+            root.join("given").display(),
             root.join("output").display()
         ),
     )
@@ -1090,14 +1117,60 @@ fn notes_after(agent: &str, output: &str) -> (String, bool) {
         .args(["--agent", agent])
         .output()
         .expect("failed to run recall analyze");
-    let notes = fs::read_to_string(session.join("meeting.md")).unwrap();
-    if !run.status.success() {
-        let error = output_text(&run);
-        let (_, raw) = error.split_once("What the agent printed is in ").unwrap();
-        assert_eq!(fs::read_to_string(raw.trim()).unwrap(), output);
-    }
+    let said = output_text(&run);
+    let raw = said.split_once("What the agent printed is in ");
+    let result = OverGoodNotes {
+        notes: fs::read_to_string(session.join("meeting.md")).unwrap(),
+        ok: run.status.success(),
+        given: fs::read_to_string(root.join("given")).ok(),
+        raw_output: raw.and_then(|(_, path)| fs::read_to_string(path.trim()).ok()),
+        said,
+    };
     let _ = fs::remove_dir_all(root);
-    (notes, run.status.success())
+    result
+}
+
+/// Codex adds the file of a saved skill when the text holds `$` and its name.
+#[cfg(unix)]
+#[test]
+fn a_transcript_cannot_name_a_codex_skill() {
+    let transcript = "# T\n\n- [00:01.000 - 00:03.000] **mic:** Ask $deploy for $500.\n";
+    let answer = "{\"summary\":\"S\",\"decisions\":[{\"decision\":\"Ask $\u{2060}deploy\",\"evidence\":\"Ask $\u{2060}deploy for $\u{2060}500.\",\"timestamp\":\"00:01.000\"}]}";
+    let run = analyze_over_good_notes("codex", transcript, &printed_by("codex", &[answer]));
+    assert!(run.ok, "{}", run.said);
+    let given = run.given.unwrap();
+    assert!(!given.contains("$deploy"), "{given}");
+    assert!(given.contains("$\u{2060}deploy"), "{given}");
+    assert!(run.notes.contains("Ask $deploy"), "{}", run.notes);
+    assert!(!run.notes.contains('\u{2060}'), "{}", run.notes);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_long_meeting_arrives_whole_or_nothing_is_sent() {
+    let meeting = |lines: usize| {
+        (0..lines)
+            .map(|line| format!("- [00:01.000 - 00:03.000] **mic:** Line {line:05} of a long meeting that goes on and on for hours.\n"))
+            .collect::<String>()
+    };
+    let (long, too_long) = (meeting(3_500), meeting(13_000));
+    assert!(long.len() > 300_000 && too_long.len() > 1_100_000);
+    let answer = r#"{"summary":"New"}"#;
+    for agent in ["grok", "cline", "codex", "claude", "opencode", "pi"] {
+        let output = printed_by(agent, &[answer]);
+        let run = analyze_over_good_notes(agent, &long, &output);
+        assert!(run.ok && run.notes.contains("New"), "{agent}: {}", run.said);
+        assert!(run.given.unwrap().contains(long.trim_end()), "{agent}");
+
+        let run = analyze_over_good_notes(agent, &too_long, &output);
+        assert!(!run.ok && run.notes == "good notes", "{agent}");
+        assert!(run.given.is_none(), "{agent} was started");
+        assert!(
+            run.said.contains("This meeting is too long") && run.said.contains("Nothing was sent"),
+            "{agent}: {}",
+            run.said
+        );
+    }
 }
 
 /// What `agent` prints when its messages are `texts`, after the prompt again.
