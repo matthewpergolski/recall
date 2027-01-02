@@ -279,3 +279,55 @@ fn search_skips_folders_without_metadata_and_the_stand_in_title() {
     let found = project.search(&["recall", "session"]);
     assert!(found.starts_with("Nothing matched."), "{found}");
 }
+
+/// Transcribing again keeps old text in hidden folders and in copies beside the
+/// transcript. Search shows only what the transcript says now.
+#[test]
+fn search_does_not_show_text_that_was_replaced() {
+    let project = Project::new("search-replaced");
+    let note = "_Earlier text that is not below is in `transcript-earlier-1.md`._";
+    let session = meeting(
+        &project.sessions,
+        "sync",
+        1,
+        "Sync",
+        &[
+            (
+                "transcript.md",
+                &format!("# Transcript: Sync\n\n{note}\n\n## Clean Conversation\n\n- [00:01.000 - 00:02.000] **mic:** The budget is final.\n"),
+            ),
+            (
+                "transcript-earlier-1.md",
+                "- [00:01.000 - 00:02.000] **mic:** The budget is a draft.\n",
+            ),
+        ],
+    );
+    for file in [
+        "history/0001/replaced.md",
+        "history/0001/heard/mic/chunk-00000.txt",
+        "history/0001/older-debug/raw-tracks.md",
+        "transcription/raw-tracks.md",
+    ] {
+        let path = session.join(".recall").join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "The budget is a draft.\n").unwrap();
+    }
+    meeting(
+        &project.sessions,
+        "silent",
+        2,
+        "Silent",
+        &[(
+            "transcript.md",
+            &format!("# Transcript: Silent\n\n{note}\n\n_No clean transcript text returned._\n"),
+        )],
+    );
+
+    let found = project.search(&["budget"]);
+    assert!(found.contains("The budget is final."), "{found}");
+    assert!(found.contains("1 line in 1 meeting. Searched 2"), "{found}");
+    let found = project.search(&["draft"]);
+    assert!(found.starts_with("Nothing matched."), "{found}");
+    let found = project.search(&["earlier"]);
+    assert!(found.starts_with("Nothing matched."), "{found}");
+}

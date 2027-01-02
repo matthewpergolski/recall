@@ -8,6 +8,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use jiff::{tz::TimeZone, Timestamp, Zoned};
 use serde_json::Value;
 
+use crate::replace_file::replace_file;
+
 pub const INTERNAL_DIR: &str = ".recall";
 pub const FALLBACK_TIMEZONE: &str = "America/New_York";
 
@@ -447,7 +449,7 @@ fn write_session_files(session: &Session) -> io::Result<()> {
     fs::write(notes_path(&session.path), notes_markdown(session))?;
     fs::write(
         session.path.join("transcript.md"),
-        transcript_markdown(session),
+        starting_transcript(&session.title),
     )?;
     Ok(())
 }
@@ -527,10 +529,10 @@ fn notes_markdown(session: &Session) -> String {
     )
 }
 
-fn transcript_markdown(session: &Session) -> String {
+/// What `transcript.md` says until the first transcription.
+pub fn starting_transcript(title: &str) -> String {
     format!(
-        "# Transcript: {}\n\nTranscript will appear here after audio capture and transcription are wired in.\n",
-        session.title
+        "# Transcript: {title}\n\nTranscript will appear here after audio capture and transcription are wired in.\n"
     )
 }
 
@@ -569,6 +571,11 @@ pub fn transcription_dir(session_path: &Path) -> PathBuf {
 
 pub fn transcription_work_dir(session_path: &Path) -> PathBuf {
     internal_dir(session_path).join("work/transcription")
+}
+
+/// What each transcription heard and replaced. Nothing in it is cleared.
+pub fn history_dir(session_path: &Path) -> PathBuf {
+    internal_dir(session_path).join("history")
 }
 
 pub fn state_dir(session_path: &Path) -> PathBuf {
@@ -1090,8 +1097,8 @@ pub fn mark_transcript_ready(session_path: &Path) -> io::Result<()> {
         return Ok(());
     }
 
-    let meeting = fs::read_to_string(&meeting_path)?;
-    let meeting = meeting
+    let old = fs::read_to_string(&meeting_path)?;
+    let meeting = old
         .replace(
             "> Status: Awaiting capture and transcription",
             "> Status: Transcript ready; analysis pending",
@@ -1100,7 +1107,10 @@ pub fn mark_transcript_ready(session_path: &Path) -> io::Result<()> {
             "_Pending transcription and analysis._",
             "_Transcript ready. Run agent analysis to generate meeting notes._",
         );
-    fs::write(meeting_path, meeting)
+    if meeting == old {
+        return Ok(());
+    }
+    replace_file(&meeting_path, &meeting)
 }
 
 fn refresh_meeting_capture_context(session_path: &Path) -> io::Result<()> {

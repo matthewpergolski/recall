@@ -1,14 +1,19 @@
 mod agent_launch;
 mod analysis;
 mod audio;
+mod audio_removal;
 mod capture_sources;
 mod citations;
 mod config;
 mod doctor_install;
+mod history;
+mod kept_transcript;
 mod loudness;
 mod mic_recorder;
+mod old_transcript;
 mod opencode_tools_off;
 mod places;
+mod replace_file;
 mod search;
 mod session;
 mod system_recorder;
@@ -671,6 +676,9 @@ fn run_transcribe(args: Vec<String>, tui_defaults: &TuiOptions) {
                     track.audio_path.display()
                 );
             }
+            for note in result.notes {
+                println!("  Note: {note}");
+            }
         }
         Err(error) => {
             eprintln!("Transcription failed: {error}");
@@ -1285,6 +1293,7 @@ fn parse_transcribe_options(
         require_apple,
         generation,
         keep_audio: tui_defaults.keep_audio,
+        session_is_open: false,
     })
 }
 

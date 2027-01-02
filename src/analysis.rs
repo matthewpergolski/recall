@@ -11,12 +11,14 @@ use crate::agent_launch::{
     program_is_available, AgentLaunchConfig, EnvFault, PreparedCommand, BUILTIN_AGENTS,
 };
 use crate::audio::{
-    generation_is_current, lock_session_publish, read_capture_progress, session_folder_is_sticky,
+    generation_is_current, lock_session, read_capture_progress, session_folder_is_sticky,
 };
 use crate::citations::{
     format_time, note_lines, parse_time, timed_lines, trace, trace_note, NoteLine, Quote, Source,
     TranscriptLine,
 };
+use crate::history::change_title;
+use crate::old_transcript::EARLIER_NOTE_START;
 use crate::opencode_tools_off::{deny_opencode_tools, printed_within, SETTINGS_TIME_LIMIT};
 use crate::session::{
     analysis_dir, markers_path, metadata_path, notes_path, read_session_title,
@@ -364,7 +366,7 @@ pub fn analyze(options: &AnalyzeOptions) -> io::Result<AnalyzeResult> {
         }
     }
 
-    let _lock = lock_session_publish(&session_path)?;
+    let _lock = lock_session(&session_path)?;
     if analysis_generation_is_stale(&session_path, options.generation) {
         return Ok(stale_analyze_result(&session_path));
     }
@@ -818,12 +820,16 @@ fn codex_server_names(printed: &[u8]) -> Option<Vec<String>> {
 /// The transcript as the agent is given it: without the list of mic lines
 /// that were left out for having no speech under them. That list is for a
 /// person to look over. An agent would take its lines for things that were said.
+/// The note that names files with earlier text is left out as well.
 fn transcript_for_agent(transcript: &str) -> String {
     let mut kept = Vec::new();
     let mut in_left_out_list = false;
     for line in transcript.lines() {
         if line.starts_with(LEFT_OUT_NOTE_START) {
             in_left_out_list = true;
+            continue;
+        }
+        if line.starts_with(EARLIER_NOTE_START) {
             continue;
         }
         if in_left_out_list {
@@ -1362,6 +1368,7 @@ fn write_analysis_markdown(
 fn update_session_title_files(session_path: &Path, title: &str) -> io::Result<Vec<PathBuf>> {
     let mut written = Vec::new();
 
+    let old_title = read_session_title(session_path).unwrap_or_default();
     let metadata_path = metadata_path(session_path);
     if metadata_path.exists() {
         let metadata = fs::read_to_string(&metadata_path)?;
@@ -1377,14 +1384,8 @@ fn update_session_title_files(session_path: &Path, title: &str) -> io::Result<Ve
         }
     }
 
-    let transcript_path = session_path.join("transcript.md");
-    if transcript_path.exists() {
-        let transcript = fs::read_to_string(&transcript_path)?;
-        if transcript.starts_with("# Transcript: ") {
-            let updated = replace_first_line(&transcript, &format!("# Transcript: {title}"));
-            fs::write(&transcript_path, updated)?;
-            written.push(transcript_path);
-        }
+    if change_title(session_path, &old_title, title)? {
+        written.push(session_path.join("transcript.md"));
     }
 
     for (path, prefix) in [
@@ -2622,6 +2623,9 @@ mod tests {
         // A transcript with no such list is passed on as it is.
         let plain = "# Transcript: Sync\n\n- [00:01.000 - 00:02.000] **mic:** Hello.\n";
         assert_eq!(super::transcript_for_agent(plain), plain);
+        let note = "_Earlier text that is not below is in `transcript-earlier-1.md`._\n";
+        let noted = plain.replacen('\n', &format!("\n{note}"), 1);
+        assert_eq!(super::transcript_for_agent(&noted), plain);
 
         let session_dir = session_with_transcript("prompt", transcript);
         let prompt =

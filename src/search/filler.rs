@@ -1,6 +1,7 @@
 //! Text that Recall itself writes into a session: headings, headers and
 //! placeholders. Nobody said it, so search never matches it.
 
+use crate::old_transcript::EARLIER_NOTE_START;
 use crate::transcription::LEFT_OUT_NOTE_START;
 
 /// Which kind of file is being read. Each has its own header lines.
@@ -82,6 +83,7 @@ fn is_placeholder(line: &str) -> bool {
     PLACEHOLDERS.contains(&line)
         || line.starts_with("_Suppressed ")
         || line.starts_with(LEFT_OUT_NOTE_START)
+        || line.starts_with(EARLIER_NOTE_START)
 }
 
 fn is_header(line: &str, kind: FileKind, before_first_section: bool) -> bool {

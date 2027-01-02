@@ -760,6 +760,7 @@ enum TranscriptionUiEvent {
         generation: u32,
         transcript_path: PathBuf,
         published: bool,
+        notes: Vec<String>,
     },
     Failed {
         session_path: PathBuf,
@@ -1895,8 +1896,9 @@ impl App {
             }
         } else if matches!(self.state, CaptureState::Ended) {
             if let Some(session_path) = self.session_path.clone() {
-                if self.discard_left_session_audio(&session_path) {
-                    self.toast = "Audio discarded after transcript.".to_string();
+                let notes = self.discard_left_session_audio(&session_path);
+                if !notes.is_empty() {
+                    self.toast = notes.join("\n");
                     self.quit_notice = Some(self.toast.clone());
                 }
             }
@@ -1906,16 +1908,20 @@ impl App {
         Ok(true)
     }
 
-    fn discard_left_session_audio(&self, session_path: &Path) -> bool {
-        maybe_discard_session_audio(
+    /// Gives what the user has to know about the audio.
+    fn discard_left_session_audio(&self, session_path: &Path) -> Vec<String> {
+        let removal = maybe_discard_session_audio(
             session_path,
             AudioRetention {
                 keep_audio: self.keep_audio,
                 is_recording: false,
                 is_open_session: false,
             },
-        )
-        .unwrap_or(false)
+        );
+        match removal {
+            Ok(removal) => removal.notes(session_path),
+            Err(error) => vec![format!("No audio was removed: {error}.")],
+        }
     }
 
     fn detach_background_jobs(&mut self) -> io::Result<Vec<(PathBuf, PathBuf)>> {
@@ -2477,11 +2483,10 @@ impl App {
         self.transcription_status = TranscriptionStatus::idle();
         self.analysis_status = AnalysisStatus::idle();
 
+        let mut left_audio = Vec::new();
         if let Some(previous) = self.session_path.clone() {
-            if self.discard_left_session_audio(&previous) {
-                self.live_notes
-                    .push("Audio discarded after transcript.".to_string());
-            }
+            left_audio = self.discard_left_session_audio(&previous);
+            self.live_notes.extend(left_audio.iter().cloned());
         }
 
         let options = StartOptions {
@@ -2566,6 +2571,7 @@ impl App {
         for failure in failures {
             self.live_notes.push(failure);
         }
+        self.live_notes.extend(left_audio);
 
         self.assert_capture_clock();
         Ok(())
@@ -3323,6 +3329,7 @@ impl App {
         let require_parakeet = self.require_parakeet;
         let require_apple = self.require_apple;
         let chunk_seconds = self.chunk_seconds;
+        let keep_audio = self.keep_audio;
 
         thread::spawn(move || {
             let event_session_path = session_path.clone();
@@ -3342,7 +3349,8 @@ impl App {
                 require_parakeet,
                 require_apple,
                 generation: Some(generation),
-                keep_audio: true,
+                keep_audio,
+                session_is_open: true,
             };
 
             let progress_sender = sender.clone();
@@ -3362,6 +3370,7 @@ impl App {
                         generation,
                         transcript_path: result.transcript_path,
                         published: result.published,
+                        notes: result.notes,
                     });
                 }
                 Err(error) => {
@@ -3402,7 +3411,9 @@ impl App {
                     generation,
                     transcript_path,
                     published,
+                    notes,
                 } => {
+                    self.live_notes.extend(notes);
                     let apply =
                         published && self.should_apply_generation(&session_path, generation);
                     if apply {
@@ -3422,9 +3433,9 @@ impl App {
                             "Transcript ready for {}.",
                             Self::session_label(&session_path)
                         ));
-                        if published && self.discard_left_session_audio(&session_path) {
+                        if published {
                             self.live_notes
-                                .push("Audio discarded after transcript.".to_string());
+                                .extend(self.discard_left_session_audio(&session_path));
                         }
                     }
                     if apply && self.auto_analyze {
@@ -5708,6 +5719,7 @@ mod tests {
                 generation: 1,
                 transcript_path: previous_transcript,
                 published: true,
+                notes: Vec::new(),
             })
             .unwrap();
 
@@ -5882,6 +5894,7 @@ mod tests {
                 generation: 1,
                 transcript_path: current_session.join("stale-transcript.md"),
                 published: true,
+                notes: Vec::new(),
             })
             .unwrap();
 
@@ -6096,6 +6109,7 @@ mod tests {
             "# Transcript\n\nGenerated by local Whisper transcription.\n",
         )
         .unwrap();
+        crate::history::record_as_transcribed(&session.path, 1);
         let mut app = test_app(session.path.clone());
         app.keep_audio = false;
         app.state = CaptureState::Ended;
@@ -6134,6 +6148,7 @@ mod tests {
             "# Transcript\n\nGenerated by local Whisper transcription.\n",
         )
         .unwrap();
+        crate::history::record_as_transcribed(&session.path, 1);
         let mut app = test_app(session.path.clone());
         app.keep_audio = true;
         app.state = CaptureState::Ended;

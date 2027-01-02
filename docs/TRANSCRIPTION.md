@@ -56,6 +56,84 @@ A time in `transcript.md` then means the same moment on both tracks, so lines ar
 
 Recall joins the parts back to back, as older versions did, when the start times cannot be used: a session recorded before this existed, the ScreenCaptureKit fallback recorder, a part with no record, or a start time that cannot be right. `.recall/transcription/full-debug-transcript.md` has a `## Timeline` paragraph that says which happened, how much silence was kept, and how many mic lines the bleed rules suppressed with and without the placement.
 
+### What Recall Keeps, and When Audio Goes
+
+A transcription never replaces or removes text that an earlier one left without an exact copy on disk. It never deletes an audio file that it knows, or could know, it did not fully read and turn into saved text.
+
+**Deleted audio cannot be brought back.** With `keep_audio = false`, audio is deleted at once and does not go to the Trash. A recognizer can skip a sentence and give no sign of it. No rule can see that, so the sentence goes with the audio. Damage in a recording that `ffmpeg` reads without an error cannot be seen either. Keep the default, `keep_audio = true`, when you may need to listen again.
+
+**The history.** Each transcription has a numbered folder in `.recall/history/`:
+
+- `heard/` has the words as the recognizer gave them. When Whisper fails and Recall starts it again, each try has its own folder (`try-1`, `try-2`). Recall saves the words before it changes anything. They stay when the run fails later, or when another run was faster. Lines that the cleanup drops as echo or as a repeat are here too, and not in `transcript.md`.
+- `replaced.md` is the `transcript.md` from before the run.
+- `older-debug/` is the folder `.recall/transcription/` from before the run. In a session of version 0.7.19 or older, it can have words that are nowhere else.
+- `older-mic-chunks/` and `older-call-chunks/` have the text that an older version left beside its converted audio. They appear only after a run with `--keep-wav`.
+- `record.json` says which audio files the transcript was made from, where each one starts, and which files in `heard/` have its words.
+
+`.recall/history/current` has the number of the run that `transcript.md` comes from. Recall does not change a run's folder afterwards. A run with the same result as the one before adds nothing, unless a failed try of Whisper left words of its own. The history is text only, and it grows with the runs that add to it.
+
+**Words that you remove** from `transcript.md` stay in other files of the session folder. These places can have them:
+
+- `.recall/history/`, and `transcript-earlier-1.md` and the files with the next numbers
+- `.recall/transcription/`: the raw tracks, the combined timeline, and the full debug transcript
+- `.recall/analysis/`: the text the agent got and what it answered
+- `meeting.md`, and in older sessions `summary.md`, `actions.md`, `decisions.md`, `questions.md`, and `followups.md`
+- `meeting-export.md`, or the name you gave an export
+- `.recall/work/`: text and audio from older versions or from `--keep-wav`, and the log of work that went on after you quit
+- your notes, markers, and pictures: `.recall/notes.md`, `.recall/markers.md`, and `images/`, or `notes.md` and `markers.md` in an older session
+- for words in the title, also an earlier title: `.recall/metadata.json` (`recall.json` in an older session), the first line of these files, the name of the session folder, and `.recall/chat/CONTEXT.md`
+- `audio/`, where the words can still be heard
+
+The list covers what Recall itself writes into the session folder. Exports that you saved elsewhere, notes in other apps, backups, and what an agent's own program or its provider keeps are not in it. Recall has no command that removes words everywhere.
+
+Change these files only when Recall is not running. Without `.recall/history/`, Recall does not know which audio it has read, so the audio stays until the next transcription.
+
+**Copies you can see.** When you changed `transcript.md` by hand, the next transcription that replaces it saves your version beside the new one as `transcript-earlier-1.md` (then `-2`, and so on). The new `transcript.md` names these files under its header. A transcription that finds no new audio leaves your version in place and makes no copy. Recall cannot tell if a transcript from version 0.7.19 or older was changed, so it makes one such copy the first time.
+
+**Reading again, or only adding.** While every audio file with words in the transcript is there, Recall reads all audio again. Once one of them is gone, it only adds:
+
+- The lines in `transcript.md` stay as they are, with their times. So the times in `meeting.md` stay right.
+- Recall reads only the files that have no words in the transcript yet.
+- A new take goes after everything else. So does an older file whose place is not known, and the transcription names it.
+- After a transcript from version 0.7.19 or older, the new take starts one second after the last line. When some audio of that transcript is left, Recall reads that audio instead. Lines of a take whose audio is gone are then not in the new `transcript.md`, and only in the visible copy.
+
+When a take has no audio and no lines, the transcription says so.
+
+**When an audio file is deleted.** With `keep_audio = false`, and once you have left the session, a file goes only when all of this is true:
+
+- `ffmpeg` read it to its end without an error, and it is as long as it says.
+- All of its sound reached the recognizer. `ffmpeg` converts it in up to three steps. None may report an error, and none may lose a whole sample.
+- At least one line belongs to it, or every sample of every channel is zero. A line belongs to the file that has the middle of it. A line that ends more than one second after its piece of audio does not count. The second is there because Whisper can round the end of a line up to the next full second.
+- Every word the recognizer gave for its track has a time that can be read.
+- The files in `heard/` that Recall read its words from are all there, unchanged, and the new transcript is safely on disk.
+- The file did not change since Recall read it.
+
+Every other file stays. When Recall deletes audio after a transcription, it names each file that stays, gives the reason, and says where to delete it yourself. Until the last take is transcribed, all audio stays. Common reasons: one side said nothing and the microphone heard only the room, `--track` left the file out, or the session was last transcribed by version 0.7.19 or older and has to be transcribed again first.
+
+When a transcription fails or is stopped, the old transcript or the new one is in place, never a mix. The next run puts things in order. If the last run was stopped after its transcript was in place and before the history named it as the current one, the next run deletes no audio and says so. If it was stopped later than that, the next run can delete audio as usual.
+
+With `keep_audio = false`, a recognizer that gives a piece of audio words but no times at all counts as failed. When only some of the words have no usable time, the transcription goes on, says so, and keeps the audio of that track. Those words are in `heard/`.
+
+**Start fresh.** To have all audio read again without the old lines, rename `transcript.md` and transcribe the session again. The old lines are then only in the file you renamed and in the history.
+
+**One version at a time.** Do not run two versions of Recall on one session. Version 0.7.19 and older do not see the lock of this one. This version stops with a message when an older one is busy with the session.
+
+Limits:
+
+- The raw tracks and the combined timeline in `.recall/transcription/`, and the count of suppressed mic lines, cover only the audio that was read last.
+- When a line runs over the edge of two files and the second one is read again later, a few words can appear twice.
+- When you transcribe the tracks one after the other with `--track`, and the audio of the first is gone, the second run cannot tell echo from speech. Echo from the speakers can then appear twice.
+- When a run is stopped in its last steps and you then change `transcript.md` by hand before the next run, lines of the newest take can appear twice.
+- When `mic.m4a` or `call.m4a` has audio that Recall does not know, it gets a new name, such as `mic-earlier-1.m4a`, and Recall does not read it. An older joined copy gets such a name too when a file in it is gone or was changed, or after a stop.
+- When the new joined copy may lack some sound, the old `mic.m4a` or `call.m4a` stays as it was, without the new take.
+- On a disk that cannot exchange two files in one step, such as ExFAT, an edit of `transcript.md` that is saved in the same instant as Recall replaces it can be lost. The same is true for a file that another program saves in that instant under a name that was free when Recall looked.
+- `--keep-wav` keeps the converted audio of the last run only.
+- A file without words is read again each time. If its words come later, they go to its place in the transcript.
+- On a disk that cannot lock files, such as some network disks, Recall deletes no audio.
+- A session folder that two Macs keep in sync through a cloud service is not protected.
+- Lines that an older version already erased cannot be brought back.
+- Older versions left joined copies of audio in `.recall/work/transcription/`, such as `mic-concat.m4a`. Recall does not remove them. You can delete that folder when Recall is not running.
+
 ## Multi-Hour Calls
 
 Recall chunks each audio track with `ffmpeg` before sending it to the selected ASR engine. The default engine on Apple Silicon macOS 26+ is Apple SpeechAnalyzer. `--engine parakeet` uses `parakeet-mlx`. `--engine whisper` uses `whisper-cli`. The default chunk size is 600 seconds, or 10 minutes. If Apple is the default and SpeechAnalyzer is unavailable, Recall falls back to Parakeet. If SpeechAnalyzer passes its check and then fails on the audio, Recall runs the transcription again on the fallback. The fallback note gives the reason in both cases. Passing `--engine apple` or config `engine = "apple"` errors instead of falling back.

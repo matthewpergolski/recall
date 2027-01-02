@@ -48,7 +48,7 @@ recall update
 
 ## What going back does not undo
 
-- **Recorded sessions.** They are plain files under your storage folder, and no step here touches them. An older version ignores files it does not know, such as `.recall/timeline/`.
+- **Recorded sessions.** They are plain files under your storage folder, and no step here touches them. An older version ignores files it does not know, such as `.recall/timeline/`. Before you use version 0.7.19 or older on a session, copy the whole session folder: those versions drop the lines of takes whose audio is gone. Do not run two versions at once.
 - **Other Macs.** Each Mac has its own checkout and its own installed command. Going back on one Mac changes nothing on another.
 - **GitHub.** `origin/main` stays where it is, so `recall update` on any Mac still installs the newest version. To take a release back for every Mac, undo the change on `dev` (`git revert <commit>`) through a pull request with the next version number. Then release `dev` after Matthew's yes, as "Branches and releases" in `AGENTS.md` says. The release also brings the other work on `dev`. Do not push a revert straight to `main`, and do not rewrite its history.
 - **Your config** at `~/.config/recall/config.toml`. An older version may not know a newer setting.
