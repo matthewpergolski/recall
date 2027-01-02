@@ -296,6 +296,10 @@ pub fn analyze(options: &AnalyzeOptions) -> io::Result<AnalyzeResult> {
         &notes_for_agent(&session_path),
         &options.preset,
     )?;
+    let prompt = match options.agent.as_str() {
+        "codex" => prompt.replace('$', &format!("${WORD_JOINER}")),
+        _ => prompt,
+    };
     let prompt_path = debug_dir.join("prompt.md");
     fs::write(&prompt_path, &prompt)?;
 
@@ -346,6 +350,9 @@ pub fn analyze(options: &AnalyzeOptions) -> io::Result<AnalyzeResult> {
             ),
         )
     })?;
+
+    // The agent may have copied it. Nobody sees it, but a search would miss.
+    let result_value = serde_json::from_str(&result_value.to_string().replace(WORD_JOINER, ""))?;
 
     let result_path = debug_dir.join("agent-result.json");
     fs::write(&result_path, serde_json::to_string_pretty(&result_value)?)?;
@@ -499,8 +506,10 @@ fn agent_profile(agent: &str) -> Option<AgentProfile> {
         "grok" => Some(AgentProfile {
             command: "grok",
             // The deny rule refuses every call, whatever else is allowed. The
-            // lists keep the tools out of the model's sight.
+            // lists keep the tools out of the model's sight. Without
+            // `--verbatim` Grok cuts the middle out of a long prompt.
             args: &[
+                "--verbatim",
                 "--tools",
                 "todo_write",
                 "--disallowed-tools",
@@ -650,10 +659,22 @@ fn capture_agent_output(
         .stdin(Stdio::null())
         .stderr(Stdio::piped())
         .stdout(Stdio::piped())
-        .output()?;
+        .output()
+        .map_err(|error| match error.kind() {
+            io::ErrorKind::ArgumentListTooLong => meeting_too_long(agent),
+            _ => error,
+        })?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
+        // A `command` that is a script starts the agent itself.
+        if output.stdout.is_empty()
+            && ["Argument list too long", "E2BIG"]
+                .iter()
+                .any(|words| stderr.contains(words))
+        {
+            return Err(meeting_too_long(agent));
+        }
         let refused_flag = if output.stdout.is_empty() && names_an_unknown_flag(&stderr) {
             "\nIt did not accept a setting it was started with, so nothing was sent. Recall turns its tools off and does not run it without that. Update it, or check your own `arg` lines."
         } else {
@@ -668,6 +689,13 @@ fn capture_agent_output(
     }
 
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
+}
+
+fn meeting_too_long(agent: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("This meeting is too long to analyze with {agent}. The system limits how much text a program can be started with, to about 1 MB on a Mac. Nothing was sent, and meeting.md was not changed."),
+    )
 }
 
 fn names_an_unknown_flag(stderr: &str) -> bool {
@@ -998,6 +1026,10 @@ Hold insights to the same evidence bar as a decision: every insight needs a time
         preset = preset
     ))
 }
+
+/// An invisible character. Codex adds the file of a saved skill to the prompt
+/// when the text holds `$` and its name, so this goes between the two.
+const WORD_JOINER: char = '\u{2060}';
 
 /// The summary in the prompt's example. Some agents print the prompt again,
 /// and the example must not pass for an answer.
@@ -1869,6 +1901,7 @@ mod tests {
                 "grok",
                 vec![
                     "grok",
+                    "--verbatim",
                     "--tools",
                     "todo_write",
                     "--disallowed-tools",
@@ -2004,6 +2037,7 @@ mod tests {
                     "grok",
                     "--model",
                     "sonnet",
+                    "--verbatim",
                     "--tools",
                     "todo_write",
                     "--disallowed-tools",

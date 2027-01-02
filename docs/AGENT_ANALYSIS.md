@@ -32,7 +32,7 @@ The prompt already holds the transcript, so analysis needs no tools. Someone on 
 | Grok | `--deny "*"`, and `--tools` and `--disallowed-tools` lists that leave nothing | No tool is offered, and every call is refused. |
 | Cline | `--auto-approve false` | The model still sees Cline's tools, and each call is refused. |
 | Codex | `--disable` for the shell, image, app, plugin, browser, and subagent tools; web search off; each MCP server off; a read-only sandbox that never asks | No tool can run a command or read a file. The patch tool stays, and the sandbox refuses its writes. |
-| Claude | `--tools ""`, `--disallowedTools "*"`, `--strict-mcp-config` | No tool is offered. |
+| Claude | `--bare`, `--tools ""`, `--disallowedTools "*"`, `--strict-mcp-config` | No tool is offered, and a file named after an `@` is not added. |
 | OpenCode | `OPENCODE_CONFIG_CONTENT`, for the run only | Every tool is denied. |
 | Pi | `--no-tools` | No tool is offered. |
 
@@ -56,11 +56,13 @@ Your own `arg` lines can turn tools back on:
 
 An `arg` line that is only `--` stops the launch. Your `command` and `env` lines can change what runs: a wrapper has to pass Recall's arguments on unchanged.
 
-**Codex.** Recall first asks for your MCP servers with `codex mcp list --json`, with your `-c` and `--profile` lines. It asks inside the folder that your last `--cd` (`-C`) line names, and stops with an error when that folder does not exist. A relative folder is read from the folder you started Recall in. A `command` wrapper has to pass that through and print nothing of its own.
+**Codex.** Recall first asks for your MCP servers with `codex mcp list --json`, with your `-c` and `--profile` lines. It asks inside the folder that your last `--cd` (`-C`) line names, and stops with an error when that folder does not exist. A relative folder is read from the folder you started Recall in. A `command` wrapper has to pass that through and print nothing of its own. Codex adds the file of a saved skill when the text holds `$` and its name. Recall therefore puts an invisible character after each `$` in the prompt, and takes it out of the answer before it writes the notes.
 
 **OpenCode.** It runs the agent it would have run anyway, so the model and the prompt that you saved on it still apply. Recall first reads your settings with `opencode debug config --pure`, then denies every tool on each agent in them, so your saved allow rules lose. A `command` wrapper has to pass that through and print nothing of its own. If `OPENCODE_CONFIG_CONTENT` is already set, by an `env.` line or by your shell, Recall keeps its other settings and replaces the `permission` entries. A value that is not a plain JSON object stops the launch with an error. OpenCode 2 does not accept `--pure`, so analysis with it stops with an error.
 
 If one of those two questions fails, takes longer than 60 seconds, prints more than 16 MB, or prints anything besides the answer, analysis stops and the transcript is not sent. The error does not repeat what was printed.
+
+**Long meetings.** The agent gets the whole transcript or nothing. Recall starts Grok with `--verbatim`, because Grok otherwise cuts the middle out of a prompt above about 100,000 characters. macOS lets a program start with about 1 MB of text, roughly 8,000 transcript lines. Above that, analysis stops with an error, nothing is sent, and `meeting.md` stays as it was.
 
 Check what is available on your machine:
 
