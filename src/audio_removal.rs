@@ -5,7 +5,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::audio::{audio_dir, SessionLock};
+use crate::audio::{audio_dir, SessionLock, HALF_A_COPY};
 use crate::history::{clear_work_of_dead_runs, file_check, heard_is_intact, Record, Transcript};
 use crate::replace_file::{is_side_file, move_to_free_name, step};
 
@@ -43,8 +43,9 @@ impl Removal {
     }
 }
 
-/// The one place where Recall removes audio.
-fn remove(file: &Path) -> io::Result<()> {
+/// The one place where Recall removes audio from a session, outside of the work
+/// folder that a run has for itself.
+pub fn remove(file: &Path) -> io::Result<()> {
     fs::remove_file(file)
 }
 
@@ -76,7 +77,7 @@ fn reason_to_stay(
     if !file.is_whole {
         Some("Recall could not read all of it")
     } else if !file.has_words && !file.is_silent {
-        Some("no words were found in it")
+        Some("no words with a time inside it were found")
     } else if !heard_is_intact(session, heard) {
         Some("the saved words in .recall/history are missing or changed")
     } else {
@@ -123,15 +124,24 @@ pub fn remove_transcribed_audio(session: &Path, lock: &SessionLock) -> io::Resul
                 Ok(false) => removal
                     .stays
                     .push((name, "it was changed just now".to_string())),
-                Err(error) => removal.stays.push((name, error.to_string())),
+                Err(error) => {
+                    let held = held_name(path);
+                    let is_held = !path.exists() && held.exists();
+                    let name = if is_held { name_of(&held) } else { name };
+                    removal.stays.push((name, error.to_string()));
+                }
             },
         }
     }
     Ok(removal)
 }
 
+fn held_name(path: &Path) -> PathBuf {
+    path.with_file_name(format!("{ON_ITS_WAY_OUT}{}", name_of(path)))
+}
+
 fn remove_if_unchanged(path: &Path, check: &str) -> io::Result<bool> {
-    let held = path.with_file_name(format!("{ON_ITS_WAY_OUT}{}", name_of(path)));
+    let held = held_name(path);
     move_to_free_name(path, &held)?;
     step("hold")?;
     if file_check(&held)? == check {
@@ -148,9 +158,8 @@ fn remove_if_unchanged(path: &Path, check: &str) -> io::Result<bool> {
 pub fn clean_up_after_a_stop(session: &Path) -> io::Result<()> {
     clear_work_of_dead_runs(session)?;
     for path in files_in(&audio_dir(session))? {
-        // Half of a copy that `refresh_track_alias` was making.
-        if path.extension().is_some_and(|ext| ext == "copying") {
-            fs::remove_file(&path)?;
+        if path.extension().is_some_and(|ext| ext == HALF_A_COPY) {
+            remove(&path)?;
         }
         if let Some(name) = name_of(&path).strip_prefix(ON_ITS_WAY_OUT) {
             match move_to_free_name(&path, &path.with_file_name(name)) {

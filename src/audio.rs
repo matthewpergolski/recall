@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -8,8 +8,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::audio_removal::{clean_up_after_a_stop, remove_transcribed_audio, Removal};
-use crate::history::Transcript;
-use crate::replace_file::replace_file;
+use crate::history::{file_check, Transcript};
+use crate::replace_file::{move_to_free_name, replace_file};
 use crate::session::state_dir;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -409,7 +409,7 @@ pub fn promote_legacy_aliases_to_take1(session_path: &Path) -> io::Result<()> {
             continue;
         }
         let take1 = audio_dir.join(track.segment_name(1));
-        fs::copy(&alias, &take1)?;
+        copy_to_free_name(&alias, &take1)?;
     }
     Ok(())
 }
@@ -613,7 +613,26 @@ pub struct Decoded {
     pub is_whole: bool,
     /// Every sample of every channel is zero.
     pub is_silent: bool,
-    pub sound_ms: u64,
+    pub sound: Sound,
+}
+
+/// How much sound there is: samples of each channel, and how many make a second.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Sound {
+    pub samples: u64,
+    pub rate: u64,
+}
+
+impl Sound {
+    /// True when a conversion of `source` gave this. A conversion to another
+    /// rate rounds to whole samples, so it may lack less than one.
+    pub fn has_all_of(self, source: Self) -> bool {
+        (self.samples + 1) * source.rate > source.samples * self.rate
+    }
+
+    pub fn ms(self) -> u64 {
+        (self.samples * 1000).checked_div(self.rate).unwrap_or(0)
+    }
 }
 
 /// The stated length of an AAC file counts up to four packets of 1024 samples
@@ -647,50 +666,69 @@ pub fn decode_to_the_end(
     };
     let has_ended_well = child.wait()?.success();
     let is_quiet_about_it = matches!(complaints.join(), Ok(Ok(text)) if text.is_empty());
-    let sound = measured?;
-    let ms = |samples: u64| (samples * 1000).checked_div(sound.rate).unwrap_or(0);
+    let Measured { sound, is_silent } = measured?;
+    let most = Sound {
+        samples: sound.samples + SAMPLES_WITHOUT_SOUND,
+        ..sound
+    };
     let is_whole = has_ended_well
         && is_quiet_about_it
         && sound.samples > 0
-        && stated_ms.is_some_and(|stated| ms(sound.samples + SAMPLES_WITHOUT_SOUND) >= stated);
+        && stated_ms.is_some_and(|stated| most.ms() >= stated);
     Ok(Decoded {
         is_whole,
-        is_silent: is_whole && sound.is_silent,
-        sound_ms: ms(sound.samples),
+        is_silent: is_whole && is_silent,
+        sound,
     })
 }
 
 #[derive(Default)]
 struct Measured {
-    /// Samples of each channel.
-    samples: u64,
-    rate: u64,
+    sound: Sound,
     is_silent: bool,
 }
 
-/// Reads a stream of 32-bit float WAV to its end.
-fn measure_wav(mut wav: impl Read) -> io::Result<Measured> {
-    let mut header = [0; 12];
-    if wav.read_exact(&mut header).is_err() {
-        return Ok(Measured::default());
-    }
+/// Reads up to the first sample. Gives the rate, and the bytes that one sample
+/// of every channel takes. Both are zero when there is nothing to read.
+fn read_wav_header(mut wav: impl Read) -> io::Result<(u64, u64)> {
     let (mut rate, mut bytes_per_sample) = (0, 0);
+    if wav.read_exact(&mut [0; 12]).is_err() {
+        return Ok((rate, bytes_per_sample));
+    }
     loop {
         let mut chunk = [0; 8];
         wav.read_exact(&mut chunk)?;
         if chunk.starts_with(b"data") {
-            break;
+            return Ok((rate, bytes_per_sample));
         }
         let [.., a, b, c, d] = chunk;
         let mut body = Vec::new();
         let length = u64::from(u32::from_le_bytes([a, b, c, d]));
         wav.by_ref().take(length).read_to_end(&mut body)?;
-        if let (true, [_, _, channels, _, a, b, c, d, ..]) = (chunk.starts_with(b"fmt "), &body[..])
+        if let (true, [_, _, _, _, a, b, c, d, _, _, _, _, size, _, ..]) =
+            (chunk.starts_with(b"fmt "), &body[..])
         {
             rate = u64::from(u32::from_le_bytes([*a, *b, *c, *d]));
-            bytes_per_sample = u64::from(*channels) * 4;
+            bytes_per_sample = u64::from(*size);
         }
     }
+}
+
+/// The sound in a WAV file, by the bytes that are there and not by what the
+/// header says about them.
+pub fn wav_sound(path: &Path) -> io::Result<Sound> {
+    let mut wav = io::BufReader::new(fs::File::open(path)?);
+    let (rate, bytes_per_sample) = read_wav_header(&mut wav)?;
+    let bytes = fs::metadata(path)?.len() - wav.stream_position()?;
+    Ok(Sound {
+        samples: bytes.checked_div(bytes_per_sample).unwrap_or(0),
+        rate,
+    })
+}
+
+/// Reads a stream of 32-bit float WAV to its end.
+fn measure_wav(mut wav: impl Read) -> io::Result<Measured> {
+    let (rate, bytes_per_sample) = read_wav_header(&mut wav)?;
     let mut buffer = vec![0; 1 << 16];
     let (mut bytes, mut is_silent) = (0u64, true);
     loop {
@@ -706,8 +744,10 @@ fn measure_wav(mut wav: impl Read) -> io::Result<Measured> {
         }
     }
     Ok(Measured {
-        samples: bytes.checked_div(bytes_per_sample).unwrap_or(0),
-        rate,
+        sound: Sound {
+            samples: bytes.checked_div(bytes_per_sample).unwrap_or(0),
+            rate,
+        },
         is_silent,
     })
 }
@@ -744,6 +784,26 @@ fn write_silence_wav(path: &Path, duration_ms: u64) -> io::Result<()> {
     file.flush()
 }
 
+/// Runs ffmpeg, which is told to report only errors. False when it reported
+/// one: it skips damaged sound and still ends well.
+pub fn converts_without_error(command: &mut Command, what: &str) -> io::Result<bool> {
+    let output = command.stdin(Stdio::null()).output()?;
+    if !output.status.success() {
+        return Err(io::Error::other(format!("ffmpeg failed to {what}")));
+    }
+    Ok(output.stderr.is_empty())
+}
+
+/// What joining gave at each of its steps.
+#[derive(Debug)]
+pub struct Joined {
+    /// Each part, converted to the format they share.
+    pub parts: Vec<Sound>,
+    /// All parts with the silence between them, as they went into the join.
+    pub sound: Sound,
+    pub has_no_error: bool,
+}
+
 /// Joins the parts in order. `gaps_ms[i]` is the silence that belongs before
 /// part `i + 1`: time the recorder lost between two parts. Gaps that do not
 /// number one fewer than the parts are ignored. Fails when a part cannot be read.
@@ -752,7 +812,7 @@ pub fn concat_audio_segments_with_gaps(
     segments: &[PathBuf],
     gaps_ms: &[u64],
     output: &Path,
-) -> io::Result<()> {
+) -> io::Result<Joined> {
     let gaps_ms = if gaps_ms.len() + 1 == segments.len() {
         gaps_ms
     } else {
@@ -766,10 +826,6 @@ pub fn concat_audio_segments_with_gaps(
     }
     if let Some(parent) = output.parent() {
         fs::create_dir_all(parent)?;
-    }
-    if segments.len() == 1 {
-        fs::copy(&segments[0], output)?;
-        return Ok(());
     }
 
     // Route changes can switch channel count, sample rate, and AAC/ALAC codec.
@@ -785,24 +841,21 @@ pub fn concat_audio_segments_with_gaps(
     fs::create_dir(&work)?;
     let result = (|| {
         let mut normalized = Vec::new();
+        let mut parts = Vec::new();
+        let mut has_no_error = true;
         for (index, segment) in segments.iter().enumerate() {
             let path = work.join(format!("{index:05}.wav"));
-            let status = Command::new(ffmpeg)
-                .args(["-nostdin", "-y", "-v", "error", "-i"])
-                .arg(segment)
-                .args(["-map", "0:a:0", "-af"])
-                .arg(mono_downmix_filter())
-                .args(["-ar", "48000", "-c:a", "pcm_f32le"])
-                .arg(&path)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()?;
-            if !status.success() {
-                return Err(io::Error::other(format!(
-                    "ffmpeg failed to normalize {}",
-                    segment.display()
-                )));
-            }
+            has_no_error &= converts_without_error(
+                Command::new(ffmpeg)
+                    .args(["-nostdin", "-y", "-v", "error", "-i"])
+                    .arg(segment)
+                    .args(["-map", "0:a:0", "-af"])
+                    .arg(mono_downmix_filter())
+                    .args(["-ar", "48000", "-c:a", "pcm_f32le"])
+                    .arg(&path),
+                &format!("normalize {}", segment.display()),
+            )?;
+            parts.push(wav_sound(&path)?);
             let gap_ms = index
                 .checked_sub(1)
                 .and_then(|before| gaps_ms.get(before))
@@ -828,13 +881,27 @@ pub fn concat_audio_segments_with_gaps(
         }
         let list_path = work.join("concat.txt");
         write_ffmpeg_concat_list(&list_path, &normalized)?;
-        if !run_ffmpeg_concat(ffmpeg, &list_path, output)? {
-            return Err(io::Error::other(format!(
-                "ffmpeg failed to concatenate {}",
-                output.display()
-            )));
+        has_no_error &= converts_without_error(
+            Command::new(ffmpeg)
+                .args(["-nostdin", "-y", "-v", "error"])
+                .args(["-f", "concat", "-safe", "0", "-i"])
+                .arg(&list_path)
+                .args(["-c:a", "aac", "-b:a", "192k"])
+                .arg(output),
+            &format!("concatenate {}", output.display()),
+        )?;
+        let mut sound = Sound {
+            samples: 0,
+            rate: 48_000,
+        };
+        for path in &normalized {
+            sound.samples += wav_sound(path)?.samples;
         }
-        Ok(())
+        Ok(Joined {
+            parts,
+            sound,
+            has_no_error,
+        })
     })();
     let _ = fs::remove_dir_all(work);
     result
@@ -852,6 +919,8 @@ pub(crate) fn mono_downmix_filter() -> String {
     )
 }
 
+/// Puts a copy of `source` at `mic.m4a` or `call.m4a`. Fails when a file with
+/// other content has that name.
 pub fn refresh_track_alias(
     session_path: &Path,
     track: AudioTrack,
@@ -864,18 +933,28 @@ pub fn refresh_track_alias(
             format!("audio source {} is not a file yet", source.display()),
         ));
     }
-    if source == alias {
+    if source == alias || (alias.exists() && file_check(&alias)? == file_check(source)?) {
         return Ok(alias);
     }
     if let Some(parent) = alias.parent() {
         fs::create_dir_all(parent)?;
     }
-    // In one step, so a stop leaves no half copy.
-    let draft = alias.with_extension("copying");
-    fs::copy(source, &draft)?;
-    fs::rename(&draft, &alias)?;
+    copy_to_free_name(source, &alias)?;
     Ok(alias)
 }
+
+/// Copies audio, and fails when the new name is taken. The name is given in
+/// one step, so a stop leaves no half copy there.
+fn copy_to_free_name(source: &Path, to: &Path) -> io::Result<()> {
+    let draft = to.with_extension(HALF_A_COPY);
+    fs::copy(source, &draft)
+        .and_then(|_| move_to_free_name(&draft, to))
+        .inspect_err(|_| {
+            let _ = crate::audio_removal::remove(&draft);
+        })
+}
+
+pub const HALF_A_COPY: &str = "copying";
 
 pub fn copy_take1_aliases(session_path: &Path) -> io::Result<()> {
     let audio_dir = audio_dir(session_path);
@@ -910,25 +989,6 @@ fn write_ffmpeg_concat_list(path: &Path, segments: &[PathBuf]) -> io::Result<()>
     let mut file = fs::File::create(path)?;
     writeln!(file, "{}", ffmpeg_concat_list(segments))?;
     Ok(())
-}
-
-fn run_ffmpeg_concat(ffmpeg: &Path, list_path: &Path, output: &Path) -> io::Result<bool> {
-    let mut command = Command::new(ffmpeg);
-    command
-        .arg("-y")
-        .arg("-f")
-        .arg("concat")
-        .arg("-safe")
-        .arg("0")
-        .arg("-i")
-        .arg(list_path);
-    command.args(["-c:a", "aac", "-b:a", "192k", "-nostdin"]);
-    let status = command
-        .arg(output)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()?;
-    Ok(status.success())
 }
 
 fn discover_numbered_segments(
@@ -1297,6 +1357,21 @@ mod tests {
     }
 
     #[test]
+    fn a_joined_copy_takes_no_name_that_is_in_use() {
+        let session = unique_session_dir("alias-in-use");
+        let audio = session.join("audio");
+        fs::create_dir_all(&audio).unwrap();
+        let source = audio.join("mic-001.m4a");
+        fs::write(&source, b"mic").unwrap();
+        // Another program put this here after Recall looked.
+        fs::write(audio.join("mic.m4a"), b"other").unwrap();
+        assert!(refresh_track_alias(&session, AudioTrack::Mic, &source).is_err());
+        assert_eq!(fs::read(audio.join("mic.m4a")).unwrap(), b"other");
+        assert!(!audio.join("mic.copying").exists());
+        let _ = fs::remove_dir_all(session);
+    }
+
+    #[test]
     fn helper_restarts_are_capped_and_name_part_files() {
         assert_eq!(MAX_HELPER_RESTARTS, 3);
         assert_eq!(
@@ -1467,7 +1542,17 @@ mod tests {
 
         // A gap longer than one block of silence keeps its full length.
         let long = session.join("joined-long.m4a");
-        super::concat_audio_segments_with_gaps(&ffmpeg, &parts, &[125_000], &long).unwrap();
+        let joined =
+            super::concat_audio_segments_with_gaps(&ffmpeg, &parts, &[125_000], &long).unwrap();
+        let sound_of = |path| super::decode_to_the_end(&ffmpeg, path, None).unwrap().sound;
+        let silence = 125_000 * 48;
+        assert_eq!(
+            joined.sound.samples,
+            joined.parts.iter().map(|part| part.samples).sum::<u64>() + silence
+        );
+        assert!(joined.parts[0].has_all_of(sound_of(&parts[0])));
+        assert!(sound_of(&long).has_all_of(joined.sound));
+        assert!(joined.has_no_error);
         let long_ms = super::audio_duration_ms(&ffmpeg, &long).unwrap();
         assert!(long_ms.abs_diff(back_to_back + 125_000) < 100, "{long_ms}");
 
@@ -1481,6 +1566,17 @@ mod tests {
                 .is_err()
         );
         let _ = fs::remove_dir_all(session);
+    }
+
+    #[test]
+    fn a_conversion_may_lack_less_than_one_sample() {
+        let sound = |samples, rate| super::Sound { samples, rate };
+        // 44,100 to 16,000: 100 samples become 36.3.
+        assert!(sound(36, 16_000).has_all_of(sound(100, 44_100)));
+        assert!(!sound(35, 16_000).has_all_of(sound(100, 44_100)));
+        assert!(sound(300, 48_000).has_all_of(sound(100, 16_000)));
+        assert!(!sound(299, 48_000).has_all_of(sound(100, 16_000)));
+        assert!(!sound(5, 16_000).has_all_of(sound(0, 0)));
     }
 
     #[test]

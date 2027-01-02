@@ -11,8 +11,29 @@ use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// `FAKE_FAULT` is a step (`decode`, `normalize`, `join`, or `chunk`) and then
+/// `error`, or how many milliseconds of sound the step loses without a word.
 const FAKE_FFMPEG: &str = r#"#!/bin/sh
+export LC_ALL=C
 for last; do :; done
+lost=0
+fault() {
+  [ "${FAKE_FAULT% *}" = "$1" ] || return
+  case "$FAKE_FAULT" in
+    *error) echo 'Error submitting packet to decoder' >&2 ;;
+    *) lost=${FAKE_FAULT#* } ;;
+  esac
+}
+# A WAV file of the input: its lines, and then as many bytes as the sound has.
+# $1 is the rate and $2 the bytes in a sample, as the header has them. $3 is
+# the bytes in a millisecond.
+wav() {
+  lines=$(grep -aE '^(say|pause|lost) ' "$input")
+  ms=$(echo "$lines" | awk '/^say /{ms += 5000} /^pause /{ms += $2} /^lost /{ms -= $2} END{print ms + 0}')
+  printf "RIFF----WAVEfmt \\020\\000\\000\\000\\003\\000\\001\\000$1----$2\\000\\040\\000data----"
+  printf '\n%s\n' "$lines"
+  head -c $(((ms - lost) * $3 - ${#lines} - 2)) /dev/zero | tr '\0' -
+}
 input=
 list=
 while [ $# -gt 1 ]; do
@@ -32,7 +53,7 @@ if [ -n "$describe" ]; then
 fi
 if [ -n "$decode" ] && [ "$last" = - ]; then
   # Every sample of the file, at 100 in a second.
-  [ -n "$FAKE_DECODE_ERROR" ] && echo 'Error submitting packet to decoder' >&2
+  fault decode
   printf 'RIFF\377\377\377\377WAVEfmt \020\000\000\000\003\000\001\000d\000\000\000\220\001\000\000\004\000\040\000data\377\377\377\377'
   sample='\1'
   grep -q '^say [^=]' "$input" || sample='\0'
@@ -42,21 +63,23 @@ fi
 case "$last" in
   -) if [ -n "$measure" ] && [ -n "$FAKE_LEVELS" ]; then cat "$FAKE_LEVELS"; exit; fi
      grep -q '^say ' "$input" && [ -z "$list" ] && case "$input" in *.m4a) exit 0 ;; esac; exit 1 ;;
-  *%05d.wav) chunk=$(dirname "$last")/chunk-00000.wav
-     cp "$input" "$chunk"
-     # As long as the sound: 32 bytes for each millisecond.
-     ms=$(awk '/^say /{ms += 5000} /^pause /{ms += $2} END{print ms + 0}' "$input")
-     [ -n "$FAKE_LOSES_SOUND" ] && ms=$((ms - 1000))
-     head -c $((ms * 32)) /dev/zero | tr '\0' - >>"$chunk" ;;
+  *%05d.wav) fault chunk
+     wav '\200\076\000\000' '\002' 32 >"$(dirname "$last")/chunk-00000.wav" ;;
   *) if [ -n "$list" ]; then
-       sed "s/^file '\(.*\)'$/\1/" "$input" | while read -r part; do
-         case "$part" in
-           *silence-block.wav | *-gap.wav) echo "pause $((($(wc -c <"$part") - 44) / 192))" ;;
-           *) cat "$part" ;;
-         esac
-       done >"$last"
+       fault join
+       {
+         sed "s/^file '\(.*\)'$/\1/" "$input" | while read -r part; do
+           case "$part" in
+             *silence-block.wav | *-gap.wav) echo "pause $((($(wc -c <"$part") - 44) / 192))" ;;
+             *) grep -aE '^(say|pause) ' "$part" ;;
+           esac
+         done
+         [ $lost = 0 ] || echo "lost $lost"
+         echo ----------------------------------------------------------------
+       } >"$last"
      else
-       cp "$input" "$last"
+       fault normalize
+       wav '\200\273\000\000' '\004' 192 >"$last"
      fi ;;
 esac
 "#;
@@ -64,6 +87,7 @@ esac
 /// Words that start with `~` are speech this recognizer does not hear, and `=`
 /// stands for five seconds in which every sample is zero.
 const FAKE_WHISPER: &str = r#"#!/bin/sh
+export LC_ALL=C
 [ -n "$FAKE_WHISPER_FAILS" ] && exit 1
 if [ -n "$DURING_TRANSCRIPTION" ]; then
   during=$DURING_TRANSCRIPTION
@@ -72,14 +96,16 @@ if [ -n "$DURING_TRANSCRIPTION" ]; then
 fi
 while [ $# -gt 1 ]; do
   [ "$1" = -of ] && out=$2
+  [ "$1" = --no-gpu ] && is_retry=1
   shift
 done
 deaf_to='[~=]'
+[ -n "$is_retry" ] && [ -n "$FAKE_RETRY_MISSES" ] && deaf_to=$FAKE_RETRY_MISSES
 [ -n "$FAKE_WHISPER_MISSES" ] && deaf_to=$FAKE_WHISPER_MISSES
 sed "s/^say $deaf_to.*/say ~/" "$1" >"$1.heard"
 sed -n 's/^say \([^~]\)/\1/p' "$1.heard" >"$out.txt"
 [ -n "$FAKE_WHISPER_WRITES_NO_TIMES" ] && exit 0
-awk 'BEGIN { print "WEBVTT\n" }
+awk 'BEGIN { print "WEBVTT\n"; t = ENVIRON["FAKE_WHISPER_LATE"] + 0 }
   /^pause / { t += $2 / 1000 }
   /^say ~/ { t += 5; next }
   /^say / {
@@ -94,6 +120,7 @@ if [ -n "$AFTER_TRANSCRIPTION" ]; then
   unset AFTER_TRANSCRIPTION FAKE_WHISPER_MISSES
   /bin/sh -c "$after" || exit 1
 fi
+[ -z "$FAKE_RETRY_MISSES" ] || [ -n "$is_retry" ]
 "#;
 
 struct Session {
@@ -1190,7 +1217,7 @@ fn review_9_audio_stays_when_the_folder_cannot_be_synced() {
 fn audio_that_is_decoded_with_errors_is_not_deleted() {
     let session = Session::new("decode-error");
     take(&session, 1, &["Budget is the first topic today"], &[]);
-    let said = session.transcribe_with(&[("FAKE_DECODE_ERROR", "1")]);
+    let said = session.transcribe_with(&[("FAKE_FAULT", "decode error")]);
     assert!(session.has_audio("mic-001.m4a"), "{said}");
     assert!(said.contains("could not read all of mic-001.m4a"), "{said}");
 }
@@ -1413,15 +1440,156 @@ fn the_debug_output_of_an_older_version_is_kept() {
     assert!(session.still_has("Yes, we approve"));
 }
 
+/// Second review, 3. Every step on the way to the recognizer counts, and a
+/// fifth of a second can hold a word.
 #[test]
 fn audio_stays_when_the_recognizer_did_not_get_all_of_it() {
-    let session = Session::new("lost-sound");
-    take(&session, 1, &["Budget is the first topic today"], &[]);
-    let said = session.transcribe_with(&[("FAKE_LOSES_SOUND", "1")]);
-    assert!(session.has_audio("mic-001.m4a"), "{said}");
-    assert!(said.contains("did not reach the recognizer"), "{said}");
+    for fault in [
+        "normalize error",
+        "normalize 200",
+        "join error",
+        "join 200",
+        "chunk error",
+        "chunk 200",
+    ] {
+        let session = Session::new("lost-sound");
+        take(&session, 1, &["Budget is the first topic today"], &[]);
+        take(&session, 2, &["Warehouse keys are with Dana"], &[]);
+        let said = session.transcribe_with(&[("FAKE_FAULT", fault)]);
+        for name in ["mic-001.m4a", "mic-002.m4a"] {
+            assert!(session.has_audio(name), "{fault}: {said}");
+        }
+        assert!(said.contains("have reached the recognizer"), "{said}");
+        assert_eq!(session.transcribe(), [BUDGET, WAREHOUSE], "{fault}");
+        assert!(session.audio_files().is_empty(), "{fault}");
+    }
+}
+
+/// Second review, 1. Whisper writes two lines and then fails. Its second try
+/// succeeds with one line.
+#[test]
+fn what_a_failed_try_of_the_recognizer_heard_is_kept() {
+    let session = Session::new("second-try");
+    let words = [
+        "Budget is the first topic today",
+        "Warehouse keys are with Dana",
+    ];
+    take(&session, 1, &words, &[]);
+    let said = session.transcribe_with(&[("FAKE_RETRY_MISSES", "Warehouse")]);
+    assert_eq!(session.lines(), [BUDGET], "{said}");
+    assert!(session.still_has("Warehouse keys"), "{said}");
+
+    // Also when the second try gives nothing new.
+    let session = Session::new("second-try-again");
+    session.keep_audio(true);
+    take(&session, 1, &words, &[]);
+    let settings = ("FAKE_WHISPER_MISSES", "Warehouse");
+    for _ in 0..2 {
+        session.transcribe_with(&[settings, ("FAKE_RETRY_MISSES", "Warehouse")]);
+    }
+    session.transcribe_with(&[("FAKE_RETRY_MISSES", "Warehouse")]);
+    assert_eq!(session.lines(), [BUDGET]);
+    assert!(session.still_has("Warehouse keys"));
+}
+
+/// Second review, 2. The user starts fresh, as the docs say, with a session
+/// whose words are partly only in the hidden files of an older version.
+#[test]
+fn starting_fresh_keeps_the_hidden_text_of_an_older_version() {
+    let session = session_of_0_7_19("start-fresh");
+    session.delete_audio("mic-001.m4a");
+    let debug = session.path.join(".recall/transcription");
+    let chunks = session.path.join(".recall/work/transcription/mic-chunks");
+    for folder in [&debug, &chunks] {
+        fs::create_dir_all(folder).unwrap();
+    }
+    fs::write(debug.join("raw-tracks.md"), "Yes, we approve\n").unwrap();
+    fs::write(chunks.join("chunk-00000.txt"), "No, not that one\n").unwrap();
+    fs::write(chunks.join("chunk-00000.wav"), "old working audio").unwrap();
+    fs::rename(
+        session.path.join("transcript.md"),
+        session.path.join("before.md"),
+    )
+    .unwrap();
+    take(&session, 2, &["Warehouse keys are with Dana"], &[]);
+    let output = session
+        .transcribe_command()
+        .arg("--keep-wav")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", output_text(&output));
+    assert!(session.still_has("Yes, we approve"));
+    assert!(session.still_has("No, not that one"));
+    assert!(!session.still_has("old working audio"));
+    assert!(chunks.join("chunk-00000.wav").exists());
+    assert!(!chunks.join("chunk-00000.txt").exists());
+}
+
+/// The same rule for the files of this version.
+#[test]
+fn a_run_keeps_the_debug_output_of_the_one_before() {
+    let session = three_takes("debug-output");
+    let notes = session.path.join(".recall/transcription/raw-tracks.md");
+    fs::write(&notes, "Typed into the debug output\n").unwrap();
     session.transcribe();
-    assert!(session.audio_files().is_empty());
+    take(&session, 4, &["Parking permits expire soon"], &[]);
+    session.transcribe();
+    assert!(fs::read_to_string(&notes).unwrap().contains("Parking"));
+    assert!(session.still_has("Typed into the debug output"));
+}
+
+/// Second review, 4. The recognizer gives the only line of five seconds of
+/// audio a time that is not in it. One second after the end is rounding.
+#[test]
+fn a_line_outside_of_the_audio_is_no_reason_to_delete_it() {
+    for (late_by, goes) in [("1", true), ("2", false), ("3600", false)] {
+        let session = Session::new("late-line");
+        take(&session, 1, &["Budget is the first topic today"], &[]);
+        let said = session.transcribe_with(&[("FAKE_WHISPER_LATE", late_by)]);
+        assert!(session.transcript().contains("Budget is"));
+        assert_eq!(session.audio_files().is_empty(), goes, "{late_by}: {said}");
+    }
+}
+
+/// Second review, 5. What the recognizer gave for the call disappears while it
+/// listens to the mic.
+#[test]
+fn audio_stays_when_its_saved_words_disappear_during_the_run() {
+    let session = Session::new("saved-words-gone");
+    let call = ["~", "Shipping moves into March"];
+    take(&session, 1, &["Budget is the first topic today"], &call);
+    let history = session.history();
+    let remove = format!(
+        "find '{}' -path '*/heard/call/*' -type f -delete",
+        history.display()
+    );
+    let said = session.transcribe_with(&[("DURING_TRANSCRIPTION", &remove)]);
+    assert_eq!(session.lines().len(), 2);
+    assert!(session.has_audio("call-001.m4a"), "{said}");
+    assert!(!session.has_audio("mic-001.m4a"), "{said}");
+    assert!(said.contains("missing or changed"), "{said}");
+}
+
+/// Second review, 9. The messages name what is there.
+#[test]
+fn messages_name_the_files_as_they_are() {
+    let session = Session::new("true-messages");
+    take(&session, 1, &["Budget is the first topic today"], &[]);
+    session.transcribe();
+    session.keep_audio(true);
+    take(&session, 2, &["Warehouse keys are with Dana"], &[]);
+    session.transcribe();
+    take(&session, 3, &["Renewal is signed on Friday"], &[]);
+    fs::write(session.path.join("audio/mic-003.m4a"), "x".repeat(100)).unwrap();
+    let said = session.transcribe_with(&[]);
+    assert!(said.contains("could not read mic-003.m4a"), "{said}");
+    assert!(!said.contains("all the audio that is left"), "{said}");
+    assert!(said.contains("audio that Recall can read"), "{said}");
+
+    session.keep_audio(false);
+    let said = session.transcribe_with(&[("RECALL_TEST_STEP", "fail hold")]);
+    assert!(said.contains(" .removing-mic-002.m4a ("), "{said}");
+    assert!(session.has_audio(".removing-mic-002.m4a"));
 }
 
 /// The limit of the promise. The recognizer skips a sentence and gives no sign,
@@ -1473,8 +1641,7 @@ fn audio_goes_only_once_its_words_are_saved_again() {
     session.keep_audio(false);
     assert_eq!(session.transcribe(), [BUDGET, WAREHOUSE, RENEWAL]);
     assert!(session.audio_files().is_empty());
-    let heard = session.history().join("0002/heard/mic/chunk-00000.txt");
-    assert!(fs::read_to_string(heard).unwrap().contains("Warehouse"));
+    assert!(session.still_has("Warehouse"));
 }
 
 /// Recall is stopped at each step, as by a power cut, and started twice.

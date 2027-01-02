@@ -2483,9 +2483,10 @@ impl App {
         self.transcription_status = TranscriptionStatus::idle();
         self.analysis_status = AnalysisStatus::idle();
 
+        let mut left_audio = Vec::new();
         if let Some(previous) = self.session_path.clone() {
-            self.live_notes
-                .extend(self.discard_left_session_audio(&previous));
+            left_audio = self.discard_left_session_audio(&previous);
+            self.live_notes.extend(left_audio.iter().cloned());
         }
 
         let options = StartOptions {
@@ -2570,6 +2571,7 @@ impl App {
         for failure in failures {
             self.live_notes.push(failure);
         }
+        self.live_notes.extend(left_audio);
 
         self.assert_capture_clock();
         Ok(())

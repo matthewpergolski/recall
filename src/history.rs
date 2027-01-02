@@ -4,7 +4,7 @@
 //! .recall/history/0007/heard/       what the recognizer gave, as it wrote it
 //! .recall/history/0007/record.json  what transcript.md was made from
 //! .recall/history/0007/replaced.md  the transcript.md before that
-//! .recall/history/0007/older-debug/  the debug output of version 0.7.19 or older
+//! .recall/history/0007/older-*/     other text of earlier runs that it moved aside
 //! .recall/history/current           the number of the run that is in place
 //! ```
 //!
@@ -17,13 +17,11 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::replace_file::{
-    is_side_file, replace_file, step, swap_files, sync, sync_folder, write_new,
+    is_side_file, move_to_free_name, replace_file, step, swap_files, sync, sync_folder, write_new,
 };
 use crate::session::{
     history_dir, read_session_title, starting_transcript, transcription_work_dir,
 };
-
-const OLDER_DEBUG: &str = "older-debug";
 
 /// What a transcript was made from.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -49,8 +47,8 @@ pub struct FileRecord {
     pub check: String,
     /// None when ffmpeg gave no length for a file before this one.
     pub start_ms: Option<u64>,
-    /// The run that gave this file to the recognizer, and the check value of
-    /// what it heard. None when no run did.
+    /// The run that gave this file to the recognizer, and what it heard on the
+    /// track of this file. None when no run did.
     pub heard: Option<Heard>,
     /// At least one line of the transcript belongs to this file.
     pub has_words: bool,
@@ -64,6 +62,14 @@ pub struct FileRecord {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Heard {
     pub run: u32,
+    /// Every file that Recall read the words from.
+    pub files: Vec<SavedFile>,
+}
+
+/// A file in the `heard` folder of a run, as it was when Recall read it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SavedFile {
+    pub file: String,
     pub check: String,
 }
 
@@ -276,8 +282,8 @@ impl Run {
         })
     }
 
-    /// Makes sure that what was heard is on disk, and gives its check value.
-    pub fn save_heard(&self) -> io::Result<Heard> {
+    /// Makes sure that what was heard is on disk.
+    pub fn save_heard(&self) -> io::Result<()> {
         for (_, path) in files_below(&self.heard)? {
             sync(&File::open(&path)?)?;
             if let Some(folder) = path.parent() {
@@ -292,25 +298,28 @@ impl Run {
                 sync_folder(internal)?;
             }
         }
-        step("heard")?;
-        Ok(Heard {
-            run: self.number,
-            check: heard_check(&self.heard)?,
-        })
+        step("heard")
     }
 
-    /// Version 0.7.19 and older saved what the recognizer gave only in the
-    /// debug output, which each run replaces.
-    pub fn keep_older_debug(&self, debug: &Path) -> io::Result<()> {
-        match fs::rename(debug, self.folder.join(OLDER_DEBUG)) {
+    /// Recall deletes and overwrites no text that an earlier run left. This
+    /// moves a folder with such text into the history, so that its place is free.
+    pub fn keep_older(&self, folder: &Path, name: &str) -> io::Result<()> {
+        // This removes only a folder with nothing in it.
+        if fs::remove_dir(folder).is_ok() {
+            return Ok(());
+        }
+        match move_to_free_name(folder, &self.folder.join(format!("older-{name}"))) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             moved => moved,
         }
     }
 
-    /// Forgets a run that gave the same as the one before.
-    pub fn discard(self) -> io::Result<()> {
-        fs::remove_dir_all(&self.folder)
+    /// Forgets what this run heard, when the run before heard the same. Other
+    /// text in its folder stays, such as that of a failed try.
+    pub fn discard<'a>(self, heard: impl Iterator<Item = &'a SavedFile>) {
+        for saved in heard {
+            let _ = fs::remove_file(self.heard.join(&saved.file));
+        }
     }
 }
 
@@ -349,10 +358,7 @@ pub fn clear_work_of_dead_runs(session: &Path) -> io::Result<()> {
 }
 
 fn remove_if_empty_of_words(run_folder: &Path) {
-    let has_record = ["record.json", "replaced.md", "replaced.old", OLDER_DEBUG]
-        .iter()
-        .any(|name| run_folder.join(name).exists());
-    let has_words = files_below(&run_folder.join("heard")).is_ok_and(|files| {
+    let has_words = files_below(run_folder).is_ok_and(|files| {
         files.iter().any(|(_, path)| {
             fs::read_to_string(path).map_or(true, |text| {
                 let text = text.trim();
@@ -360,7 +366,7 @@ fn remove_if_empty_of_words(run_folder: &Path) {
             })
         })
     });
-    if !has_record && !has_words {
+    if !has_words {
         let _ = fs::remove_dir_all(run_folder);
     }
 }
@@ -386,18 +392,13 @@ fn files_below(folder: &Path) -> io::Result<Vec<(String, PathBuf)>> {
     Ok(files)
 }
 
-fn heard_check(folder: &Path) -> io::Result<String> {
-    let mut all = String::new();
-    for (name, path) in files_below(folder)? {
-        all.push_str(&format!("{name} {}\n", file_check(&path)?));
-    }
-    Ok(check_value(all.as_bytes()))
-}
-
-/// True when what this run heard is still there, unchanged.
+/// True when every file that Recall read the words from is there, unchanged.
 pub fn heard_is_intact(session: &Path, heard: &Heard) -> bool {
-    heard_check(&run_folder(session, heard.run).join("heard"))
-        .is_ok_and(|check| check == heard.check)
+    let folder = run_folder(session, heard.run).join("heard");
+    let is_intact = |saved: &SavedFile| {
+        file_check(&folder.join(&saved.file)).is_ok_and(|check| check == saved.check)
+    };
+    !heard.files.is_empty() && heard.files.iter().all(is_intact)
 }
 
 /// What became of a new transcript once it was in place.
@@ -585,7 +586,13 @@ pub fn file_check(path: &Path) -> io::Result<String> {
 pub fn record_as_transcribed(session: &Path, through_take: u32) {
     let run = Run::start(session).unwrap();
     fs::write(run.heard.join("chunk.txt"), "words").unwrap();
-    let heard = run.save_heard().unwrap();
+    let heard = Heard {
+        run: run.number,
+        files: vec![SavedFile {
+            file: "chunk.txt".to_string(),
+            check: check_value(b"words"),
+        }],
+    };
     let files = fs::read_dir(session.join("audio"))
         .unwrap()
         .map(|entry| {

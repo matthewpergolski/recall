@@ -8,6 +8,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use jiff::{tz::TimeZone, Timestamp, Zoned};
 use serde_json::Value;
 
+use crate::replace_file::replace_file;
+
 pub const INTERNAL_DIR: &str = ".recall";
 pub const FALLBACK_TIMEZONE: &str = "America/New_York";
 
@@ -1079,8 +1081,8 @@ pub fn mark_transcript_ready(session_path: &Path) -> io::Result<()> {
         return Ok(());
     }
 
-    let meeting = fs::read_to_string(&meeting_path)?;
-    let meeting = meeting
+    let old = fs::read_to_string(&meeting_path)?;
+    let meeting = old
         .replace(
             "> Status: Awaiting capture and transcription",
             "> Status: Transcript ready; analysis pending",
@@ -1089,7 +1091,10 @@ pub fn mark_transcript_ready(session_path: &Path) -> io::Result<()> {
             "_Pending transcription and analysis._",
             "_Transcript ready. Run agent analysis to generate meeting notes._",
         );
-    fs::write(meeting_path, meeting)
+    if meeting == old {
+        return Ok(());
+    }
+    replace_file(&meeting_path, &meeting)
 }
 
 fn refresh_meeting_capture_context(session_path: &Path) -> io::Result<()> {
