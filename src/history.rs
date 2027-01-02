@@ -11,7 +11,7 @@
 //! Recall changes nothing in the folder of a run once the run is done.
 
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -169,8 +169,8 @@ impl Transcript {
             }
         };
         let check = check_value(text.as_deref().unwrap_or_default().as_bytes());
-        let run = current_run(session);
-        let record = read_record(session, run);
+        let run = current_run(session)?;
+        let record = read_record(session, run)?;
         let is_start = text.as_ref().is_some_and(|text| {
             text.trim().is_empty()
                 || read_session_title(session)
@@ -188,11 +188,14 @@ impl Transcript {
             return Ok(as_it_is);
         }
         // A run that was stopped after the swap left a record and no pointer.
-        let mut stopped = run_numbers(session)?
-            .into_iter()
-            .filter(|number| *number > run)
-            .filter_map(|number| Some((number, read_record(session, number)?)))
-            .filter(|(_, record)| record.transcript == check);
+        let mut stopped = Vec::new();
+        for number in run_numbers(session)? {
+            if number > run {
+                stopped.extend(read_record(session, number)?.map(|record| (number, record)));
+            }
+        }
+        stopped.retain(|(_, record)| record.transcript == check);
+        let mut stopped = stopped.into_iter();
         Ok(match (stopped.next(), stopped.next()) {
             (Some((run, record)), None) => Self {
                 record: Some(record),
@@ -215,16 +218,29 @@ fn run_folder(session: &Path, run: u32) -> PathBuf {
     history_dir(session).join(format!("{run:04}"))
 }
 
-fn current_run(session: &Path) -> u32 {
-    fs::read_to_string(history_dir(session).join("current"))
-        .ok()
-        .and_then(|number| number.trim().parse().ok())
-        .unwrap_or(0)
+fn current_run(session: &Path) -> io::Result<u32> {
+    let number = read_if_there(&history_dir(session).join("current"))?;
+    let number = String::from_utf8_lossy(&number).trim().parse();
+    Ok(number.unwrap_or(0))
 }
 
-fn read_record(session: &Path, run: u32) -> Option<Record> {
-    let text = fs::read(run_folder(session, run).join("record.json")).ok()?;
-    serde_json::from_slice(&text).ok()
+/// None when there is no record, and when it is damaged.
+fn read_record(session: &Path, run: u32) -> io::Result<Option<Record>> {
+    let text = read_if_there(&run_folder(session, run).join("record.json"))?;
+    Ok(serde_json::from_slice(&text).ok())
+}
+
+/// Empty when there is no such file. A file that is there and cannot be read
+/// is an error.
+fn read_if_there(path: &Path) -> io::Result<Vec<u8>> {
+    match fs::read(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(io::Error::new(
+            error.kind(),
+            format!("could not read {}: {error}", path.display()),
+        )),
+        read => read,
+    }
 }
 
 fn run_numbers(session: &Path) -> io::Result<Vec<u32>> {
@@ -244,6 +260,10 @@ fn run_numbers(session: &Path) -> io::Result<Vec<u32>> {
     numbers.sort_unstable();
     Ok(numbers)
 }
+
+/// Stands in the `in-use` file of a run that could not lock it. Nothing then
+/// tells whether that run has ended, so its work folder stays.
+const NO_LOCK: &[u8] = b"no lock\n";
 
 /// The folders of one run. `heard` lasts when it has words, whatever becomes of
 /// the run. `work` is gone when the run ends.
@@ -271,8 +291,10 @@ impl Run {
         fs::create_dir_all(&heard)?;
         let work = all_work.join(format!("run-{number}"));
         fs::create_dir(&work)?;
-        let in_use = File::create(work.join("in-use"))?;
-        let _ = in_use.try_lock();
+        let mut in_use = File::create(work.join("in-use"))?;
+        if in_use.try_lock().is_err() {
+            in_use.write_all(NO_LOCK)?;
+        }
         Ok(Self {
             number,
             folder,
@@ -326,7 +348,7 @@ impl Run {
 impl Drop for Run {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.work);
-        remove_if_empty_of_words(&self.folder);
+        remove_if_nothing_was_heard(&self.folder);
     }
 }
 
@@ -344,29 +366,39 @@ pub fn clear_work_of_dead_runs(session: &Path) -> io::Result<()> {
             continue;
         };
         let is_dead = match File::open(entry.path().join("in-use")) {
-            Ok(in_use) => in_use.try_lock().is_ok(),
+            Ok(in_use) => in_use.metadata()?.len() == 0 && in_use.try_lock().is_ok(),
             Err(error) => error.kind() == io::ErrorKind::NotFound,
         };
         if is_dead {
             fs::remove_dir_all(entry.path())?;
             if let Ok(number) = number.parse() {
-                remove_if_empty_of_words(&run_folder(session, number));
+                remove_if_nothing_was_heard(&run_folder(session, number));
             }
         }
     }
     Ok(())
 }
 
-fn remove_if_empty_of_words(run_folder: &Path) {
-    let has_words = files_below(run_folder).is_ok_and(|files| {
-        files.iter().any(|(_, path)| {
-            fs::read_to_string(path).map_or(true, |text| {
-                let text = text.trim();
-                !text.is_empty() && text != "WEBVTT"
-            })
-        })
-    });
-    if !has_words {
+/// Removes the folder of a run that heard nothing. Anything in it beside
+/// `heard`, and any error while looking, is a reason to keep it.
+fn remove_if_nothing_was_heard(run_folder: &Path) {
+    let heard_nothing = || -> io::Result<bool> {
+        for entry in fs::read_dir(run_folder)? {
+            let path = entry?.path();
+            if !path.ends_with("heard") && !is_side_file(&path) {
+                return Ok(false);
+            }
+        }
+        for (_, path) in files_below(&run_folder.join("heard"))? {
+            let text = fs::read_to_string(path)?;
+            if !["", "WEBVTT"].contains(&text.trim()) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    };
+    // The first one removes only a folder with nothing in it.
+    if fs::remove_dir(run_folder).is_err() && heard_nothing().unwrap_or(false) {
         let _ = fs::remove_dir_all(run_folder);
     }
 }
@@ -375,9 +407,10 @@ fn remove_if_empty_of_words(run_folder: &Path) {
 fn files_below(folder: &Path) -> io::Result<Vec<(String, PathBuf)>> {
     let mut files = Vec::new();
     for entry in fs::read_dir(folder)? {
-        let path = entry?.path();
+        let entry = entry?;
+        let path = entry.path();
         let name = path.file_name().unwrap_or_default().to_string_lossy();
-        if path.is_dir() {
+        if entry.file_type()?.is_dir() {
             let below = files_below(&path)?;
             files.extend(
                 below
@@ -625,10 +658,13 @@ pub fn record_as_transcribed(session: &Path, through_take: u32) {
 
 #[cfg(test)]
 mod tests {
-    use super::{change_title, publish, record_as_transcribed, visible_copies, Run, Transcript};
+    use super::{
+        change_title, clear_work_of_dead_runs, publish, record_as_transcribed, visible_copies, Run,
+        Transcript, NO_LOCK,
+    };
     use crate::audio::lock_session;
     use std::fs;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     const TEXT: &str = "# Transcript: Sync\n\n- [00:00.000 - 00:01.000] **mic:** Hello.\n";
 
@@ -661,6 +697,37 @@ mod tests {
         );
         let copy = fs::read_to_string(path.join("transcript-earlier-1.md")).unwrap();
         assert_eq!(copy, typed);
+        fs::remove_dir_all(session).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_cannot_be_read_does_not_count_as_missing() {
+        use std::os::unix::fs::PermissionsExt;
+        let session = session("unreadable");
+        let path = session.as_path();
+        let _lock = lock_session(path).unwrap();
+        record_as_transcribed(path, 1);
+        let set_mode = |file: &Path, mode| {
+            fs::set_permissions(file, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let history = path.join(".recall/history");
+        for file in [history.join("current"), history.join("0001/record.json")] {
+            set_mode(&file, 0o000);
+            assert!(Transcript::read(path).is_err(), "{}", file.display());
+            set_mode(&file, 0o600);
+        }
+        assert!(Transcript::read(path).unwrap().record.is_some());
+
+        // A run that could not lock its work may still go on.
+        let work = path.join(".recall/work/transcription/run-9");
+        fs::create_dir_all(&work).unwrap();
+        fs::write(work.join("in-use"), NO_LOCK).unwrap();
+        clear_work_of_dead_runs(path).unwrap();
+        assert!(work.exists());
+        fs::write(work.join("in-use"), "").unwrap();
+        clear_work_of_dead_runs(path).unwrap();
+        assert!(!work.exists());
         fs::remove_dir_all(session).unwrap();
     }
 

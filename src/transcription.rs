@@ -16,7 +16,7 @@ use crate::audio::{
     generation_is_current, lock_session, mark_audio_transcribed, read_capture_progress,
     refresh_track_alias, segment_take_index, wav_sound, AudioTrack, Decoded, SessionLock, Sound,
 };
-use crate::audio_removal::{clean_up_after_a_stop, remove};
+use crate::audio_removal::{audio_files, clean_up_after_a_stop, remove};
 use crate::capture_sources::helper_binary;
 use crate::history::{
     check_value, confirm, file_check, publish, save_visible_copy, visible_copies, FileRecord,
@@ -175,6 +175,8 @@ pub struct TrackResult {
     pub audio_path: PathBuf,
     pub text_len: usize,
     pub chunk_count: usize,
+    /// No conversion on the way to the recognizer is known to have lost sound.
+    pub has_all_sound: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -820,6 +822,7 @@ where
             audio_path: audio_path.clone(),
             text_len: clean_text.len(),
             chunk_count: chunks.len(),
+            has_all_sound,
         });
         progress(TranscriptionProgress::TrackFinished {
             track: track.label(),
@@ -1017,7 +1020,6 @@ where
             &session_path,
             &mut track_results,
             &record,
-            &there,
         ));
     }
     if options.keep_wav {
@@ -1511,14 +1513,13 @@ fn set_aside(alias: &Path) -> io::Result<String> {
 }
 
 /// Brings `mic.m4a` and `call.m4a` up to date. The file that is there is first
-/// moved to another name, and goes only when all audio in it is there as well.
+/// moved to another name. It goes only when the new one has all sound and every
+/// file in the old one is still there.
 fn refresh_published_aliases(
     session_path: &Path,
     tracks: &mut [TrackResult],
     record: &Record,
-    there: &[(u32, String)],
 ) -> Vec<String> {
-    let is_there = |check: &String| there.iter().any(|(_, other)| other == check);
     let mut notes = Vec::new();
     for result in tracks {
         let track = if result.label == Track::Call.label() {
@@ -1531,14 +1532,26 @@ fn refresh_published_aliases(
             audio_dir(session_path).join(track.alias_name()),
         );
         let alias = &result.audio_path;
-        let is_known = |check: String| {
-            is_there(&check)
-                || record
-                    .joined
-                    .iter()
-                    .any(|copy| copy.check == check && copy.sources.iter().all(is_there))
-        };
         let name = track.alias_name();
+        if !result.has_all_sound {
+            notes.push(format!(
+                "audio/{name} was not brought up to date, because the new copy may lack some sound."
+            ));
+            continue;
+        }
+        // Looks at what is there now, and not at what this run began with.
+        let is_there_twice = |earlier: &Path| -> io::Result<bool> {
+            let check = file_check(earlier)?;
+            let others: Vec<String> = audio_files(session_path)?
+                .iter()
+                .filter(|path| *path != earlier)
+                .filter_map(|path| file_check(path).ok())
+                .collect();
+            let is_there = |check: &String| others.contains(check);
+            let mut joined = record.joined.iter();
+            Ok(is_there(&check)
+                || joined.any(|copy| copy.check == check && copy.sources.iter().all(is_there)))
+        };
         let mut refresh = || -> io::Result<()> {
             if !alias.exists() || file_check(alias)? == file_check(&source)? {
                 return refresh_track_alias(session_path, track, &source).map(|_| ());
@@ -1546,11 +1559,11 @@ fn refresh_published_aliases(
             let moved = set_aside(alias)?;
             let refreshed = refresh_track_alias(session_path, track, &source);
             let earlier = alias.with_file_name(&moved);
-            if refreshed.is_ok() && is_known(file_check(&earlier)?) {
+            if refreshed.is_ok() && is_there_twice(&earlier).unwrap_or(false) {
                 return remove(&earlier);
             }
             notes.push(format!(
-                "Recall does not know what is in audio/{name}, or could not replace it. It is now audio/{moved}."
+                "The old audio/{name} is now audio/{moved}. It may have audio that is nowhere else."
             ));
             refreshed.map(|_| ())
         };

@@ -13,6 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// `FAKE_FAULT` is a step (`decode`, `normalize`, `join`, or `chunk`) and then
 /// `error`, or how many milliseconds of sound the step loses without a word.
+/// With `FAKE_JOIN_DROPS`, a join leaves out the first part and reports an error.
 const FAKE_FFMPEG: &str = r#"#!/bin/sh
 export LC_ALL=C
 for last; do :; done
@@ -69,6 +70,11 @@ case "$last" in
        fault join
        {
          sed "s/^file '\(.*\)'$/\1/" "$input" | while read -r part; do
+           if [ -n "$FAKE_JOIN_DROPS" ]; then
+             echo 'Error submitting packet to decoder' >&2
+             unset FAKE_JOIN_DROPS
+             continue
+           fi
            case "$part" in
              *silence-block.wav | *-gap.wav) echo "pause $((($(wc -c <"$part") - 44) / 192))" ;;
              *) grep -aE '^(say|pause) ' "$part" ;;
@@ -886,9 +892,8 @@ impl Session {
             for entry in fs::read_dir(folder).unwrap() {
                 let path = entry.unwrap().path();
                 let name = path.file_name().unwrap().to_string_lossy().into_owned();
-                let is_half = [".tmp", ".old", ".copying"]
-                    .iter()
-                    .any(|end| name.ends_with(end));
+                let is_half = [".tmp", ".old"].iter().any(|end| name.ends_with(end))
+                    || name.starts_with(".copying-");
                 if is_half || name.starts_with(".removing-") {
                     left.push(path.clone());
                 }
@@ -1536,6 +1541,103 @@ fn a_run_keeps_the_debug_output_of_the_one_before() {
     session.transcribe();
     assert!(fs::read_to_string(&notes).unwrap().contains("Parking"));
     assert!(session.still_has("Typed into the debug output"));
+}
+
+/// Third review, 1. Recall can move the old debug output and not look into it.
+/// That is no reason to take the run's folder for an empty one.
+#[test]
+fn a_folder_that_cannot_be_read_does_not_cost_the_history() {
+    let session = Session::new("unreadable-folder");
+    session.keep_audio(true);
+    take(&session, 1, &["Budget is the first topic today"], &[]);
+    session.transcribe();
+    let before = session.transcript();
+    let set_mode = |folder: &PathBuf, mode| {
+        fs::set_permissions(folder, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    set_mode(&session.path.join(".recall/transcription"), 0o300);
+    take(&session, 2, &["Warehouse keys are with Dana"], &[]);
+    session.keep_audio(false);
+    let said = session.transcribe_with(&[]);
+    let run = session.history().join("0002");
+    set_mode(&run.join("older-debug"), 0o700);
+    assert_eq!(
+        fs::read_to_string(run.join("replaced.md")).unwrap(),
+        before,
+        "{said}"
+    );
+    assert!(run.join("record.json").exists());
+    assert!(session.still_has("Warehouse keys"));
+}
+
+/// Third review, 2. The joined copy of the last run is the only good one: the
+/// new join fails, and `mic-001.m4a` is replaced while the recognizer runs.
+#[test]
+fn an_old_joined_copy_stays_when_the_new_one_is_not_whole() {
+    let session = Session::new("failed-join");
+    session.keep_audio(true);
+    let unheard = "~ The safe code is on the blue card";
+    take(
+        &session,
+        1,
+        &["Budget is the first topic today", unheard],
+        &[],
+    );
+    session.transcribe();
+    take(&session, 2, &["Warehouse keys are with Dana"], &[]);
+    let first = session.path.join("audio/mic-001.m4a");
+    let other = session.root.join("other.m4a");
+    fs::write(&other, format!("say Something else\n{}\n", "-".repeat(64))).unwrap();
+    let replace = format!("cp '{}' '{}'", other.display(), first.display());
+    let settings = [
+        ("FAKE_JOIN_DROPS", "1"),
+        ("DURING_TRANSCRIPTION", replace.as_str()),
+    ];
+    let said = session.transcribe_with(&settings);
+    let has_phrase = |name: &String| {
+        fs::read_to_string(session.path.join("audio").join(name))
+            .unwrap()
+            .contains("safe code")
+    };
+    let with_phrase: Vec<String> = session
+        .audio_files()
+        .into_iter()
+        .filter(has_phrase)
+        .collect();
+    assert!(!with_phrase.is_empty(), "{said}");
+    assert!(
+        said.contains(&format!("audio/{}", with_phrase[0])),
+        "{said}"
+    );
+}
+
+/// The new join is good, but a file that is in the old one went meanwhile.
+#[test]
+fn an_old_joined_copy_stays_when_a_file_in_it_is_gone() {
+    let session = three_takes("source-gone");
+    take(&session, 4, &["Parking permits expire soon"], &[]);
+    let first = session.path.join("audio/mic-001.m4a");
+    let old = fs::read(session.path.join("audio/mic.m4a")).unwrap();
+    let remove = format!("rm -f '{}'", first.display());
+    let said = session.transcribe_with(&[("DURING_TRANSCRIPTION", &remove)]);
+    assert!(said.contains("audio/mic-earlier-1.m4a"), "{said}");
+    let earlier = session.path.join("audio/mic-earlier-1.m4a");
+    assert_eq!(fs::read(earlier).unwrap(), old);
+}
+
+/// Third review, 4. Only the joined copy went, and both takes are still there.
+#[test]
+fn a_message_does_not_call_a_copy_the_audio() {
+    let session = Session::new("only-the-copy");
+    session.keep_audio(true);
+    take(&session, 1, &["Budget is the first topic today"], &[]);
+    take(&session, 2, &["Warehouse keys are with Dana"], &[]);
+    session.transcribe();
+    session.keep_audio(false);
+    let said = session.transcribe_with(&[("FAKE_FAULT", "chunk error")]);
+    assert_eq!(session.audio_files(), ["mic-001.m4a", "mic-002.m4a"]);
+    assert!(said.contains("Removed only mic.m4a"), "{said}");
+    assert!(!said.contains("Audio discarded"), "{said}");
 }
 
 /// Second review, 4. The recognizer gives the only line of five seconds of

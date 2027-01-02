@@ -101,12 +101,11 @@ fn swap_in_steps(new: &Path, path: &Path) -> io::Result<()> {
 /// Moves a file, and fails when the new name is taken.
 pub fn move_to_free_name(from: &Path, to: &Path) -> io::Result<()> {
     match rename_with(from, to, RENAME_EXCL) {
-        Err(error) if has_no_such_rename(&error) => {
-            if to.symlink_metadata().is_ok() {
-                return Err(io::ErrorKind::AlreadyExists.into());
-            }
-            fs::rename(from, to)
-        }
+        Err(error) if has_no_such_rename(&error) => match to.symlink_metadata() {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => fs::rename(from, to),
+            Err(error) => Err(error),
+            Ok(_) => Err(io::ErrorKind::AlreadyExists.into()),
+        },
         moved => moved,
     }
 }

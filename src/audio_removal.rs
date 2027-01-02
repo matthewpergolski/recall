@@ -24,8 +24,13 @@ impl Removal {
     /// What the user is told. Empty when there was nothing to remove.
     pub fn notes(&self, session: &Path) -> Vec<String> {
         let mut notes = Vec::new();
+        let is_only_copies = self.removed.iter().all(|name| ALIASES.contains(&&**name));
         if !self.removed.is_empty() {
-            notes.push("Audio discarded after transcript.".to_string());
+            notes.push(if is_only_copies {
+                format!("Removed only {}.", self.removed.join(" and "))
+            } else {
+                "Audio discarded after transcript.".to_string()
+            });
         }
         if !self.stays.is_empty() {
             let files: Vec<String> = self
@@ -158,7 +163,7 @@ fn remove_if_unchanged(path: &Path, check: &str) -> io::Result<bool> {
 pub fn clean_up_after_a_stop(session: &Path) -> io::Result<()> {
     clear_work_of_dead_runs(session)?;
     for path in files_in(&audio_dir(session))? {
-        if path.extension().is_some_and(|ext| ext == HALF_A_COPY) {
+        if name_of(&path).starts_with(HALF_A_COPY) {
             remove(&path)?;
         }
         if let Some(name) = name_of(&path).strip_prefix(ON_ITS_WAY_OUT) {
@@ -173,7 +178,7 @@ pub fn clean_up_after_a_stop(session: &Path) -> io::Result<()> {
 
 /// Every audio file, the joined copies first. If only part of them can go, a
 /// copy is not left without the files it was made from.
-fn audio_files(session: &Path) -> io::Result<Vec<PathBuf>> {
+pub fn audio_files(session: &Path) -> io::Result<Vec<PathBuf>> {
     let mut files = files_in(&audio_dir(session))?;
     files.retain(|path| {
         !is_side_file(path) && path.is_file() && path.extension().is_some_and(|ext| ext == "m4a")
@@ -183,8 +188,10 @@ fn audio_files(session: &Path) -> io::Result<Vec<PathBuf>> {
 }
 
 fn is_alias(path: &Path) -> bool {
-    ["mic.m4a", "call.m4a"].contains(&&*name_of(path))
+    ALIASES.contains(&&*name_of(path))
 }
+
+const ALIASES: [&str; 2] = ["mic.m4a", "call.m4a"];
 
 fn files_in(folder: &Path) -> io::Result<Vec<PathBuf>> {
     match fs::read_dir(folder) {

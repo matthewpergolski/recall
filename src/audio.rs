@@ -385,6 +385,8 @@ pub fn session_folder_is_sticky(session_path: &Path) -> bool {
 
 pub fn prepare_continued_take(session_path: &Path) -> io::Result<ContinuedTake> {
     promote_legacy_aliases_to_take1(session_path)?;
+    // A take number counts as free only when Recall can see all names.
+    fs::read_dir(audio_dir(session_path))?;
     let take_index = next_take_index(session_path);
     Ok(ContinuedTake {
         take_index,
@@ -946,7 +948,8 @@ pub fn refresh_track_alias(
 /// Copies audio, and fails when the new name is taken. The name is given in
 /// one step, so a stop leaves no half copy there.
 fn copy_to_free_name(source: &Path, to: &Path) -> io::Result<()> {
-    let draft = to.with_extension(HALF_A_COPY);
+    let name = to.file_name().unwrap_or_default().to_string_lossy();
+    let draft = to.with_file_name(format!("{HALF_A_COPY}{name}"));
     fs::copy(source, &draft)
         .and_then(|_| move_to_free_name(&draft, to))
         .inspect_err(|_| {
@@ -954,7 +957,9 @@ fn copy_to_free_name(source: &Path, to: &Path) -> io::Result<()> {
         })
 }
 
-pub const HALF_A_COPY: &str = "copying";
+/// How the names of files begin that Recall is still copying. It is removed
+/// after a stop, so no other program should use it.
+pub const HALF_A_COPY: &str = ".copying-";
 
 pub fn copy_take1_aliases(session_path: &Path) -> io::Result<()> {
     let audio_dir = audio_dir(session_path);
@@ -1356,6 +1361,21 @@ mod tests {
         let _ = fs::remove_dir_all(session);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn no_take_number_is_free_when_the_audio_folder_cannot_be_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let session = unique_session_dir("unreadable-audio");
+        let audio = session.join("audio");
+        fs::create_dir_all(&audio).unwrap();
+        fs::write(audio.join("mic-001.m4a"), b"mic").unwrap();
+        fs::set_permissions(&audio, fs::Permissions::from_mode(0o300)).unwrap();
+        let take = prepare_continued_take(&session);
+        fs::set_permissions(&audio, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(take.is_err(), "{take:?}");
+        let _ = fs::remove_dir_all(session);
+    }
+
     #[test]
     fn a_joined_copy_takes_no_name_that_is_in_use() {
         let session = unique_session_dir("alias-in-use");
@@ -1367,7 +1387,7 @@ mod tests {
         fs::write(audio.join("mic.m4a"), b"other").unwrap();
         assert!(refresh_track_alias(&session, AudioTrack::Mic, &source).is_err());
         assert_eq!(fs::read(audio.join("mic.m4a")).unwrap(), b"other");
-        assert!(!audio.join("mic.copying").exists());
+        assert_eq!(fs::read_dir(&audio).unwrap().count(), 2);
         let _ = fs::remove_dir_all(session);
     }
 
@@ -2032,7 +2052,7 @@ mod tests {
         let copies = session.join(".recall/work/transcription/run-9/audio");
         fs::create_dir_all(&copies).unwrap();
         fs::write(copies.join("mic-001.m4a"), b"mic").unwrap();
-        fs::write(session.join("audio/mic.copying"), b"mi").unwrap();
+        fs::write(session.join("audio/.copying-mic.m4a"), b"mi").unwrap();
         assert!(discards(&session, false, false));
         assert!(!copies.exists());
         assert_eq!(fs::read_dir(session.join("audio")).unwrap().count(), 0);

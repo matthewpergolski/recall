@@ -70,22 +70,23 @@ A transcription never replaces or removes text that an earlier one left without 
 - `older-mic-chunks/` and `older-call-chunks/` have the text that an older version left beside its converted audio. They appear only after a run with `--keep-wav`.
 - `record.json` says which audio files the transcript was made from, where each one starts, and which files in `heard/` have its words.
 
-`.recall/history/current` has the number of the run that `transcript.md` comes from. Recall does not change a run's folder afterwards. A run with the same result as the one before adds nothing. The history is text only, and it grows with each run that changes something.
+`.recall/history/current` has the number of the run that `transcript.md` comes from. Recall does not change a run's folder afterwards. A run with the same result as the one before adds nothing, unless a failed try of Whisper left words of its own. The history is text only, and it grows with the runs that add to it.
 
-**Words that you remove** from `transcript.md` stay in other files of the session folder. To remove them there too, look in all of these:
+**Words that you remove** from `transcript.md` stay in other files of the session folder. These places can have them:
 
 - `.recall/history/`, and `transcript-earlier-1.md` and the files with the next numbers
 - `.recall/transcription/`: the raw tracks, the combined timeline, and the full debug transcript
 - `.recall/analysis/`: the text the agent got and what it answered
-- `meeting.md`, and `meeting-export.md` when you made one
+- `meeting.md`, and in older sessions `summary.md`, `actions.md`, `decisions.md`, `questions.md`, and `followups.md`
+- `meeting-export.md`, or the name you gave an export
 - `.recall/work/`: text and audio from older versions or from `--keep-wav`, and the log of work that went on after you quit
-- your notes and markers: `.recall/notes.md` and `.recall/markers.md`, or `notes.md` and `markers.md` in an older session, and pictures in `images/`
-- the title: `.recall/metadata.json`, the first line of each of these files, and the name of the session folder
+- your notes, markers, and pictures: `.recall/notes.md`, `.recall/markers.md`, and `images/`, or `notes.md` and `markers.md` in an older session
+- for words in the title, also an earlier title: `.recall/metadata.json` (`recall.json` in an older session), the first line of these files, the name of the session folder, and `.recall/chat/CONTEXT.md`
 - `audio/`, where the words can still be heard
 
-This list covers only the session folder. Exports that you saved elsewhere, notes in other apps, backups, and what an agent's own program or its provider keeps are not in it. Recall has no command that removes words everywhere.
+The list covers what Recall itself writes into the session folder. Exports that you saved elsewhere, notes in other apps, backups, and what an agent's own program or its provider keeps are not in it. Recall has no command that removes words everywhere.
 
-Do this when Recall is not running. Without `.recall/history/`, Recall does not know which audio it has read, so the audio stays until the next transcription.
+Change these files only when Recall is not running. Without `.recall/history/`, Recall does not know which audio it has read, so the audio stays until the next transcription.
 
 **Copies you can see.** When you changed `transcript.md` by hand, the next transcription that replaces it saves your version beside the new one as `transcript-earlier-1.md` (then `-2`, and so on). The new `transcript.md` names these files under its header. A transcription that finds no new audio leaves your version in place and makes no copy. Recall cannot tell if a transcript from version 0.7.19 or older was changed, so it makes one such copy the first time.
 
@@ -123,7 +124,8 @@ Limits:
 - When a line runs over the edge of two files and the second one is read again later, a few words can appear twice.
 - When you transcribe the tracks one after the other with `--track`, and the audio of the first is gone, the second run cannot tell echo from speech. Echo from the speakers can then appear twice.
 - When a run is stopped in its last steps and you then change `transcript.md` by hand before the next run, lines of the newest take can appear twice.
-- When `mic.m4a` or `call.m4a` has audio that Recall does not know, it gets a new name, such as `mic-earlier-1.m4a`. Recall does not read it, and does not delete it. The same name can be left after a stop while Recall was making a new joined copy.
+- When `mic.m4a` or `call.m4a` has audio that Recall does not know, it gets a new name, such as `mic-earlier-1.m4a`, and Recall does not read it. An older joined copy gets such a name too when a file in it is gone or was changed, or after a stop.
+- When the new joined copy may lack some sound, the old `mic.m4a` or `call.m4a` stays as it was, without the new take.
 - On a disk that cannot exchange two files in one step, such as ExFAT, an edit of `transcript.md` that is saved in the same instant as Recall replaces it can be lost. The same is true for a file that another program saves in that instant under a name that was free when Recall looked.
 - `--keep-wav` keeps the converted audio of the last run only.
 - A file without words is read again each time. If its words come later, they go to its place in the transcript.
